@@ -3,6 +3,8 @@
 # a user timer for anthony) and reinstalls when it moved. Pull, not push, because CI
 # cannot ssh into dev2. Installed at ~/bin/holi-days-pull.
 set -euo pipefail
+# A small Bun app: deploy-gate's default 8 GB free-RAM floor would hold it for 10 min on a busy dev2.
+export DEPLOY_MIN_FREE_GB=2
 cd /opt/holi.days
 git fetch -q origin main
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0

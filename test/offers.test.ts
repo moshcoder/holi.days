@@ -22,6 +22,7 @@ describe('offers for widgets', () => {
   test('keywords pull matching calendars first', () => {
     const { svc } = setup()
     expect(svc.offers({ limit: 1, keywords: ['kwanzaa'] })[0]!.calendar).toBe('kwanzaa')
+    expect(svc.offers({ limit: 1, keywords: ['halloween'] })[0]!.calendar).toBe('halloween') // 10 months out
   })
   test('a booked door is skipped', async () => {
     const { svc } = setup()

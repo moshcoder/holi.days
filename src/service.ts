@@ -293,11 +293,13 @@ export class Service {
       if (!e) continue
       const doors = this.doors(e)
       const free = doors.filter((d) => d.state === 'locked' && !d.taken)
-      const next = free.find((d) => d.date <= horizon)
-      if (!next) continue
       const hay = `${c.slug} ${c.name} ${c.blurb}`.toLowerCase()
+      const score = words.filter((w) => hay.includes(w)).length
+      // A calendar the site matches is worth showing months ahead; the rest only when close.
+      const next = score ? free[0] : free.find((d) => d.date <= horizon)
+      if (!next) continue
       scored.push({
-        score: words.filter((w) => hay.includes(w)).length,
+        score,
         offer: {
           calendar: c.slug,
           name: c.name,
