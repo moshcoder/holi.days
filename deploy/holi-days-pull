@@ -1,0 +1,11 @@
+#!/bin/bash
+# Deploy on merge, pulled: dev2 checks origin/main every 2 minutes (holi-days-pull.timer,
+# a user timer for anthony) and reinstalls when it moved. Pull, not push, because CI
+# cannot ssh into dev2. Installed at ~/bin/holi-days-pull.
+set -euo pipefail
+cd /opt/holi.days
+git fetch -q origin main
+[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] && exit 0
+git merge -q --ff-only origin/main
+echo "holi-days-pull: at $(git log --oneline -1)"
+exec ./bin/install.sh
