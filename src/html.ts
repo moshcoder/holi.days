@@ -226,6 +226,7 @@ ${error && !error.field ? `<p class="err block">${esc(error.message)}</p>` : ''}
 ${free.length ? `<form method="post" action="/book" class="book-form">
   <input type="hidden" name="calendar" value="${esc(c.slug)}">
   <input type="hidden" name="year" value="${c.year}">
+  ${values.ref ? `<input type="hidden" name="ref" value="${v('ref')}">` : ''}
   <fieldset><legend>Your door</legend>
     <div class="door-pick">${doors
       .map((d) => {
@@ -309,10 +310,15 @@ npx @profullstack/holidays book advent 2026 12 --name Acme --url acme.com --tagl
 GET  /api/v1/calendars/:slug            ?year=2026
 GET  /api/v1/calendars/:slug/:year/doors/:n
 GET  /api/v1/today                      ?date=2026-12-24
+GET  /api/v1/offers                     ?limit=3&keywords=a,b&ref=yoursite   next free doors, for widgets
 POST /api/v1/book                       {calendar, year, door, name, url, tagline, description?, logoUrl?, highlights?, email}
 GET  /api/v1/bookings/:id
 POST /api/v1/subscribe                  {email, calendar}
 GET  /c/:slug.ics   /c/:slug/feed.xml   /feed.xml</pre>
+<h2>Sell doors on your site</h2>
+<p>Drop in the <code>@profullstack/marketing-widgets</code> buy-a-day widget: it lists the next free doors and tags every sale with your site.</p>
+<pre>&lt;script type="module" src="https://cdn.jsdelivr.net/npm/@profullstack/marketing-widgets/src/widgets.js"&gt;&lt;/script&gt;
+&lt;pf-buy-a-day ref="yoursite.com" keywords="halloween,gifts"&gt;&lt;/pf-buy-a-day&gt;</pre>
 <p>JSON in, JSON out, CORS open for reads. <code>POST /api/v1/book</code> answers with a CoinPay <code>checkout_url</code>; the door goes live when it is paid.</p>
 </div>`,
   })

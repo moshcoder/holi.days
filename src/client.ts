@@ -15,6 +15,7 @@ export type BookInput = {
   logoUrl?: string
   highlights?: string[]
   email: string
+  ref?: string
 }
 
 export type BookResult = { bookingId: string; checkoutUrl: string; sessionId: string; priceUsd: number; holdMinutes: number; door: string }

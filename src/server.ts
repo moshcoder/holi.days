@@ -10,6 +10,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { type Context, Hono } from 'hono'
+import { getCookie, setCookie } from 'hono/cookie'
 import { CALENDARS, calendar, edition } from './calendars.ts'
 import type { Backend, BookInput } from './client.ts'
 import { Store } from './db.ts'
@@ -18,7 +19,7 @@ import * as html from './html.ts'
 import { createMcpServer } from './mcp.ts'
 import { startPitFooterRefresh } from './pit-footer.ts'
 import { startRingFooterRefresh } from './ring-footer.ts'
-import { consoleMailer, esc, InputError, resendMailer, Service } from './service.ts'
+import { cleanRef, consoleMailer, esc, InputError, resendMailer, Service } from './service.ts'
 import { VERSION } from './version.ts'
 
 const PUBLIC_DIR = join(import.meta.dir, '..', 'public')
@@ -88,6 +89,13 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     c.header('referrer-policy', 'strict-origin-when-cross-origin')
   })
 
+  // First touch wins: a visitor sent by a widget (?ref=<site>) stays that site's for 30 days.
+  app.use('*', async (c, next) => {
+    const ref = cleanRef(c.req.query('ref'))
+    if (ref && !getCookie(c, 'hd_ref')) setCookie(c, 'hd_ref', ref, { path: '/', maxAge: 30 * 86_400, sameSite: 'Lax', secure: true, httpOnly: true })
+    await next()
+  })
+
   const page = (c: Context, body: string, status = 200) => c.html(body, status as any)
   const notFound = (c: Context, what = 'That page') => page(c, html.messagePage('Not found', `<p>${esc(what)} is not here. <a href="/calendars">See every calendar</a>.</p>`), 404)
   const fail = (c: Context, e: unknown) => {
@@ -147,7 +155,13 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   const bookForm = (c: Context, slug: string, year?: number, n?: number) => {
     try {
       const e = svc.edition(slug, year)
-      return page(c, html.bookFormPage(svc.summary(e.calendar, e), svc.doors(e), n ?? null))
+      // A widget link can prefill: ?ref=<site>&url=&name=&tagline=
+      const pre: Record<string, string> = {}
+      for (const k of ['ref', 'url', 'name', 'tagline']) {
+        const v = c.req.query(k)
+        if (v) pre[k] = v.slice(0, 200)
+      }
+      return page(c, html.bookFormPage(svc.summary(e.calendar, e), svc.doors(e), n ?? null, null, pre))
     } catch (err) {
       return fail(c, err)
     }
@@ -159,7 +173,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     const f = Object.fromEntries(Object.entries(await c.req.parseBody()).map(([k, v]) => [k, String(v)]))
     if (!formLimit(clientIp(c))) return page(c, html.messagePage('Slow down', '<p>Too many tries from here. Wait a few minutes.</p>'), 429)
     try {
-      const r = await svc.book({ calendar: f.calendar ?? '', year: Number(f.year), door: Number(f.door), name: f.name ?? '', url: f.url ?? '', tagline: f.tagline ?? '', description: f.description, logoUrl: f.logoUrl, highlights: f.highlights, email: f.email ?? '' })
+      const r = await svc.book({ calendar: f.calendar ?? '', year: Number(f.year), door: Number(f.door), name: f.name ?? '', url: f.url ?? '', tagline: f.tagline ?? '', description: f.description, logoUrl: f.logoUrl, highlights: f.highlights, email: f.email ?? '', ref: f.ref || getCookie(c, 'hd_ref') })
       return c.redirect(r.checkoutUrl, 303)
     } catch (e) {
       if (!(e instanceof InputError) && !(e instanceof Error)) throw e
@@ -230,6 +244,12 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     const d = c.req.query('date')
     if (d && !/^\d{4}-\d{2}-\d{2}$/.test(d)) return c.json({ error: 'date is YYYY-MM-DD' }, 400)
     return json(c, () => api.day(d))
+  })
+  app.get('/api/v1/offers', (c) => {
+    const keywords = (c.req.query('keywords') ?? '').split(',').map((k) => k.trim()).filter(Boolean).slice(0, 20)
+    const offers = svc.offers({ limit: Number(c.req.query('limit')) || 3, keywords, ref: c.req.query('ref') ?? null })
+    c.header('cache-control', 'public, max-age=300')
+    return c.json({ offers, about: svc.link('/about'), book: svc.link('/book') })
   })
   app.post('/api/v1/book', async (c) => {
     if (!formLimit(clientIp(c))) return c.json({ error: 'Too many tries, wait a few minutes' }, 429)

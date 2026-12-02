@@ -205,6 +205,8 @@ export class Service {
     logoUrl?: string
     highlights?: string[] | string
     email: string
+    /** The site whose widget sent the buyer. */
+    ref?: string
   }): Promise<{ bookingId: string; checkoutUrl: string; sessionId: string; priceUsd: number; holdMinutes: number; door: string }> {
     const cp = this.config.coinpay
     if (!cp) throw new InputError('Booking is not open on this server yet.')
@@ -240,6 +242,7 @@ export class Service {
         email,
         priceUsd: e.calendar.price,
         holdUntil: this.now() + HOLD_MS,
+        ref: cleanRef(input.ref),
       },
       this.now(),
     )
@@ -255,7 +258,7 @@ export class Service {
         customerEmail: email,
         accountId: email,
         property: new URL(this.config.origin).hostname,
-        metadata: { booking_id: held.id, calendar: e.calendar.slug, year: e.year, door: d.n, product: 'door' },
+        metadata: { booking_id: held.id, calendar: e.calendar.slug, year: e.year, door: d.n, product: 'door', ...(held.ref ? { ref: held.ref } : {}) },
         successUrl: this.link(`/booked/${held.id}`),
         cancelUrl: this.link(`/c/${e.calendar.slug}/${e.year}/${d.n}`),
         expiresInMinutes: HOLD_MS / 60_000,
@@ -270,6 +273,47 @@ export class Service {
     }
     this.store.setSession(held.id, session.id)
     return { bookingId: held.id, checkoutUrl: session.url, sessionId: session.id, priceUsd: e.calendar.price, holdMinutes: HOLD_MS / 60_000, door: label }
+  }
+
+  /**
+   * Doors to sell on someone else's site (@profullstack/marketing-widgets): the
+   * first free door of each calendar starting within `withinDays`, calendars that
+   * match the host site's keywords first, then soonest. Each carries a book URL
+   * that tags the sale with `ref`.
+   */
+  offers({ limit = 3, keywords = [], ref = null, withinDays = 120 }: { limit?: number; keywords?: string[]; ref?: string | null; withinDays?: number } = {}): Offer[] {
+    const today = this.today()
+    const horizon = new Date(Date.parse(`${today}T00:00:00Z`) + withinDays * 86_400_000).toISOString().slice(0, 10)
+    const words = keywords.map((k) => k.toLowerCase().trim()).filter((k) => k.length > 2)
+    const tag = cleanRef(ref)
+    const qs = tag ? `?ref=${encodeURIComponent(tag)}` : ''
+    const scored: { score: number; offer: Offer }[] = []
+    for (const c of CALENDARS) {
+      const e = currentEdition(c, today)
+      if (!e) continue
+      const doors = this.doors(e)
+      const free = doors.filter((d) => d.state === 'locked' && !d.taken)
+      const next = free.find((d) => d.date <= horizon)
+      if (!next) continue
+      const hay = `${c.slug} ${c.name} ${c.blurb}`.toLowerCase()
+      scored.push({
+        score: words.filter((w) => hay.includes(w)).length,
+        offer: {
+          calendar: c.slug,
+          name: c.name,
+          emoji: c.emoji,
+          year: e.year,
+          door: next.n,
+          date: next.date,
+          price: c.price,
+          doorsLeft: free.length,
+          bookUrl: this.link(`/book/${c.slug}/${e.year}/${next.n}${qs}`),
+          calendarUrl: this.link(`/c/${c.slug}${qs}`),
+        },
+      })
+    }
+    scored.sort((a, b) => b.score - a.score || a.offer.date.localeCompare(b.offer.date))
+    return scored.slice(0, Math.min(Math.max(1, limit), 12)).map((x) => x.offer)
   }
 
   /** Where a booking stands (the success page and `holidays status`). */
@@ -375,6 +419,25 @@ export class Service {
     }
     return out
   }
+}
+
+export type Offer = {
+  calendar: string
+  name: string
+  emoji: string
+  year: number
+  door: number
+  date: string
+  price: number
+  doorsLeft: number
+  bookUrl: string
+  calendarUrl: string
+}
+
+/** A referring site, kept short and to host characters. */
+export const cleanRef = (s: unknown): string | null => {
+  const v = String(s ?? '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/[^a-z0-9.-]/g, '').slice(0, 120)
+  return v || null
 }
 
 export const esc = (s: unknown) =>

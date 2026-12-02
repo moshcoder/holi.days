@@ -34,6 +34,8 @@ export type Booking = {
   paymentId: string | null
   createdAt: number
   paidAt: number | null
+  /** The site whose widget sent the buyer (marketing-widgets), or null. */
+  ref: string | null
 }
 
 export type Subscriber = { email: string; calendar: string; token: string; confirmed: boolean; createdAt: number }
@@ -85,6 +87,8 @@ export class Store {
         PRIMARY KEY (calendar, date)
       );
     `)
+    const cols = (this.db.query('PRAGMA table_info(bookings)').all() as { name: string }[]).map((c) => c.name)
+    if (!cols.includes('ref')) this.db.exec('ALTER TABLE bookings ADD COLUMN ref TEXT')
   }
 
   private row(r: any): Booking {
@@ -108,6 +112,7 @@ export class Store {
       paymentId: r.payment_id,
       createdAt: r.created_at,
       paidAt: r.paid_at,
+      ref: r.ref ?? null,
     }
   }
 
@@ -130,13 +135,13 @@ export class Store {
   }
 
   /** Hold a door for a checkout. Returns null when someone else holds it. */
-  hold(b: Omit<Booking, 'id' | 'status' | 'checkoutSessionId' | 'paymentId' | 'createdAt' | 'paidAt'>, now = Date.now()): Booking | null {
+  hold(b: Omit<Booking, 'id' | 'status' | 'checkoutSessionId' | 'paymentId' | 'createdAt' | 'paidAt' | 'ref'> & { ref?: string | null }, now = Date.now()): Booking | null {
     const tx = this.db.transaction(() => {
       if (this.holder(b.calendar, b.year, b.door, now)) return null
       const bid = id('bk')
       this.db
-        .query('INSERT INTO bookings (id, calendar, year, door, date, status, name, url, tagline, description, logo_url, highlights, email, price_usd, hold_until, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(bid, b.calendar, b.year, b.door, b.date, 'pending', b.name, b.url, b.tagline, b.description, b.logoUrl, JSON.stringify(b.highlights), b.email, b.priceUsd, b.holdUntil, now)
+        .query('INSERT INTO bookings (id, calendar, year, door, date, status, name, url, tagline, description, logo_url, highlights, email, price_usd, hold_until, created_at, ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(bid, b.calendar, b.year, b.door, b.date, 'pending', b.name, b.url, b.tagline, b.description, b.logoUrl, JSON.stringify(b.highlights), b.email, b.priceUsd, b.holdUntil, now, b.ref ?? null)
       return this.get(bid)
     })
     return tx.immediate()
