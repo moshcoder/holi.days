@@ -7,6 +7,8 @@
  *   holidays show <slug> [year]   one calendar, door by door
  *   holidays door <slug> <year> <n>
  *   holidays book <slug> <year> <door> --name N --url U --tagline T --email E [--description D] [--logo URL] [--highlight H]...
+ *   holidays verify <booking-id>
+ *   holidays leaderboard
  *   holidays status <booking-id>
  *   holidays subscribe <slug> <email>
  *   holidays mcp                  the MCP server on stdio
@@ -24,9 +26,12 @@ const HELP = `holidays ${VERSION}: advent-style calendars for every holiday (hol
   holidays show <slug> [year]       one calendar, door by door
   holidays door <slug> <year> <n>   one door
   holidays book <slug> <year> <door> --name N --url U --tagline T --email E
-                [--description D] [--logo URL] [--highlight H]...
-                                    hold a door and print the CoinPay checkout link
-  holidays status <booking-id>      is it paid and live?
+                [--description D] [--logo URL] [--highlight H]... [--paid]
+                                    hold a door: free with the badge (prints it),
+                                    or --paid for a CoinPay checkout link
+  holidays verify <booking-id>      check the badge on your site
+  holidays status <booking-id>      is it live?
+  holidays leaderboard              top referrers
   holidays subscribe <slug> <email> the morning email for one calendar
   holidays mcp                      MCP server on stdio (claude mcp add holidays -- npx -y @profullstack/holidays mcp)
 
@@ -76,7 +81,8 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
       case 'calendars': {
         const cs = await api.calendars()
         out(cs, () => {
-          for (const c of cs) line(`${c.running ? '●' : ' '} ${c.emoji} ${c.name.padEnd(32)} ${c.start} → ${c.end}  ${String(c.doors).padStart(2)} doors  $${c.price}  ${c.slug}`)
+          for (const c of cs) line(`${c.running ? '●' : ' '} ${c.emoji} ${c.name.padEnd(32)} ${c.start} → ${c.end}  ${String(c.doors).padStart(2)} doors  ${c.slug}`)
+          line('\nEvery door is free with the holi.days badge on your site.')
         })
         return 0
       }
@@ -97,7 +103,7 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
         const v = await api.calendar(args[0], args[1] ? Number(args[1]) : undefined)
         out(v, () => {
           const c = v.calendar
-          line(`${c.emoji} ${c.name} ${c.year}: ${c.start} → ${c.end}, $${c.price}/door\n${c.blurb}\n`)
+          line(`${c.emoji} ${c.name} ${c.year}: ${c.start} → ${c.end}, free with the badge or $${c.price}/door without\n${c.blurb}\n`)
           for (const d of v.doors) {
             const p = d.product ?? d.house
             line(`  ${String(d.n).padStart(2)}  ${d.date}  ${d.state === 'locked' ? (d.taken ? 'booked' : `free, book: holidays book ${c.slug} ${c.year} ${d.n} …`) : `${p!.name}${d.house ? ' (house pick)' : ''}`}`)
@@ -113,7 +119,7 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
           const d = v.door
           const p = d.product ?? d.house
           line(`${v.calendar.emoji} ${v.calendar.name} ${v.calendar.year}, door ${d.n} (${d.date})`)
-          if (d.state === 'locked') line(d.taken ? 'Booked. Opens 00:00 UTC on its date.' : `Free: $${d.price}`)
+          if (d.state === 'locked') line(d.taken ? 'Booked. Opens 00:00 UTC on its date.' : `Available: free with the badge, or $${d.price} without`)
           else line(`${p!.name}: ${p!.tagline}\n${p!.url}`)
           line(d.page)
         })
@@ -132,8 +138,30 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
           logoUrl: flag('logo'),
           highlights: all('highlight'),
           email: flag('email') ?? '',
+          path: has('paid') ? 'paid' : 'badge',
         })
-        out(r, () => line(`Held ${r.door} for ${r.holdMinutes} minutes. Pay $${r.priceUsd} here (any coin or PayPal):\n${r.checkoutUrl}\n\nThen: holidays status ${r.bookingId}`))
+        out(r, () =>
+          r.checkoutUrl
+            ? line(`Held ${r.door} for ${r.holdMinutes} minutes. Pay $${r.priceUsd} here (any coin or PayPal):\n${r.checkoutUrl}\n\nThen: holidays status ${r.bookingId}`)
+            : line(`Held ${r.door} for ${r.holdMinutes} minutes, free with the badge.\n\n1. Put this on your site:\n${r.badge!.html}\n\n2. holidays verify ${r.bookingId}\n3. Click the link we emailed you.\n\nBoth done within the hold and the door is live: ${r.bookingUrl}`),
+        )
+        return 0
+      }
+      case 'verify': {
+        if (!args[0]) throw new Error('holidays verify <booking-id>')
+        const r = await api.verifyBadge(args[0])
+        out(r, () => line(`${r.ok ? 'Badge found.' : 'Badge not found.'} ${r.detail}\nStatus: ${r.status}${r.status === 'pending' && !r.emailConfirmed ? ' (click the link we emailed you)' : ''}`))
+        return r.ok ? 0 : 1
+      }
+      case 'leaderboard': {
+        const lb = await api.leaderboard()
+        out(lb, () => {
+          for (const [title, rows] of [[lb.season.label, lb.season.rows], ['All time', lb.allTime]] as const) {
+            line(`${title}:`)
+            if (!rows.length) line('  nobody yet')
+            rows.forEach((r, i) => line(`  ${String(i + 1).padStart(2)}. ${r.site.padEnd(32)} ${String(r.visits).padStart(6)} visits  ${String(r.bookings).padStart(4)} bookings`))
+          }
+        })
         return 0
       }
       case 'status': {

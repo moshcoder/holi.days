@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { signWebhook } from '@profullstack/coinpay-onboard'
 import { Store } from '../src/db.ts'
 import { createApp } from '../src/server.ts'
+import { armFor, armPrice, emailUnit } from '../src/pricing.ts'
 import { Service } from '../src/service.ts'
 
 const SECRET = 'whsec_test'
@@ -26,7 +27,7 @@ function setup(now = '2026-11-20T12:00:00Z') {
   return { svc, app, mail, clock }
 }
 
-const product = { name: 'Acme', url: 'acme.example', tagline: 'Rockets for everyone', email: 'buyer@example.com' }
+const product = { name: 'Acme', url: 'acme.example', tagline: 'Rockets for everyone', email: 'buyer@example.com', path: 'paid' as const }
 
 function paid(svc: Service, sessionId: string, bookingId: string) {
   const raw = JSON.stringify({ id: 'evt_1', type: 'payment.confirmed', data: { payment_id: 'pay_1', status: 'confirmed', checkout_session_id: sessionId, metadata: { booking_id: bookingId } } })
@@ -38,10 +39,10 @@ describe('booking', () => {
     const { svc, app, mail, clock } = setup()
     const r = await svc.book({ calendar: 'advent', year: 2026, door: 5, ...product })
     expect(r.checkoutUrl).toContain('coinpayportal.com/checkout/')
-    expect(r.priceUsd).toBe(49)
+    expect(r.priceUsd).toBe(armPrice(armFor(emailUnit('buyer@example.com'))))
     // Held: nobody else can take door 5.
     await expect(svc.book({ calendar: 'advent', year: 2026, door: 5, ...product })).rejects.toThrow(/taken/)
-    expect(paid(svc, r.sessionId, r.bookingId)).toEqual({ ok: true, settled: true })
+    expect(paid(svc, r.sessionId!, r.bookingId)).toEqual({ ok: true, settled: true })
     expect(svc.booking(r.bookingId)!.status).toBe('live')
     await Bun.sleep(5)
     expect(mail.some((m) => m.subject.startsWith('Booked: Acme'))).toBe(true)
@@ -67,10 +68,10 @@ describe('booking', () => {
     const b = await svc.book({ calendar: 'halloween', year: 2027, door: 31, ...product, name: 'Other' })
     expect(b.bookingId).not.toBe(a.bookingId)
     // The first buyer pays late: the door went to someone else, so it is not settled.
-    expect(paid(svc, a.sessionId, a.bookingId).settled).toBe(false)
+    expect(paid(svc, a.sessionId!, a.bookingId).settled).toBe(false)
     expect(svc.webhook('{}', 't=1,v1=00')).toEqual({ ok: false, status: 401 })
-    expect(paid(svc, b.sessionId, b.bookingId).settled).toBe(true)
-    expect(paid(svc, b.sessionId, b.bookingId).settled).toBe(false)
+    expect(paid(svc, b.sessionId!, b.bookingId).settled).toBe(true)
+    expect(paid(svc, b.sessionId!, b.bookingId).settled).toBe(false)
   })
 
   test('refuses opened doors, bad input and unknown calendars', async () => {

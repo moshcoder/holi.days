@@ -73,7 +73,7 @@ export async function runTui(api: Backend & { base?: string }): Promise<void> {
     })
     if (s.open) {
       const { calendar: c, doors } = s.open
-      ui.panel({ title: `${c.start} → ${c.end} · $${c.price}/door` }, (b: any) => {
+      ui.panel({ title: `${c.start} → ${c.end} · free with the badge, $${c.price} without` }, (b: any) => {
         for (const d of doors) {
           const p = d.product ?? d.house
           const what = d.state === 'locked' ? (d.taken ? 'booked' : 'free') : `${p!.name}${d.house ? ' (house pick)' : ''}: ${p!.tagline}`
@@ -92,7 +92,7 @@ export async function runTui(api: Backend & { base?: string }): Promise<void> {
       ui.panel({ title: s.busy ?? 'Calendars (● running now)' }, (b: any) => {
         s.cals.slice(Math.max(0, s.at - 15), Math.max(0, s.at - 15) + 32).forEach((c) => {
           const i = s.cals.indexOf(c)
-          b.text(`${i === s.at ? '›' : ' '} ${c.running ? '●' : ' '} ${c.emoji} ${c.name.padEnd(30)} ${c.start} → ${c.end}  ${String(c.doors).padStart(2)} doors  $${c.price}`, { fg: i === s.at ? theme.accent : theme.text, bold: i === s.at })
+          b.text(`${i === s.at ? '›' : ' '} ${c.running ? '●' : ' '} ${c.emoji} ${c.name.padEnd(30)} ${c.start} → ${c.end}  ${String(c.doors).padStart(2)} doors`, { fg: i === s.at ? theme.accent : theme.text, bold: i === s.at })
         })
       })
     }

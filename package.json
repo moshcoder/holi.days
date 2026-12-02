@@ -1,12 +1,17 @@
 {
   "name": "@profullstack/holidays",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "holi.days: advent-style calendars for every holiday and season. One product behind each door, opening on its day. Web, API, MCP, CLI and TUI.",
   "type": "module",
   "license": "MIT",
   "homepage": "https://holi.days.pit.world",
-  "repository": { "type": "git", "url": "https://github.com/moshcoder/holi.days" },
-  "bin": { "holidays": "bin/holidays" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/moshcoder/holi.days"
+  },
+  "bin": {
+    "holidays": "bin/holidays"
+  },
   "files": ["bin", "src", "public", "README.md"],
   "scripts": {
     "start": "bun src/server.ts",
@@ -16,6 +21,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@profullstack/abtest": "^0.1.0",
     "@profullstack/coinpay-onboard": "^0.5.1",
     "@profullstack/cross-promo": "^0.1.0",
     "@profullstack/footer": "latest",
@@ -23,5 +29,8 @@
     "hono": "^4.13.14",
     "zod": "^4.6.7"
   },
-  "devDependencies": { "@types/bun": "latest", "typescript": "^5.9.3" }
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.9.3"
+  }
 }

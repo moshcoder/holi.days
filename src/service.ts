@@ -2,21 +2,30 @@
  * holi.days: what the site, the API, the MCP server and the CLI all do.
  *
  * Doors open at 00:00 UTC on their date. Behind an open door is the product
- * that paid for it, or a house pick (src/house.ts) when nobody did. A future
+ * that booked it, or a house pick (src/house.ts) when nobody did. A future
  * door shows only whether it is taken: who booked it is a surprise until it
  * opens.
  *
- * Booking: pick a calendar, a year and a door, describe the product, pay on
- * CoinPay's hosted checkout. The door is held for HOLD_MS while the buyer
- * pays; the webhook makes it live. No human step: a paid door is live. An
- * admin can hide a door that breaks the rules (src/server.ts /api/v1/admin).
+ * Booking: pick a calendar, a year and a door, describe the product. Free
+ * with the holi.days badge on your site (src/badge.ts: verified on booking,
+ * rechecked daily until the door opens), or paid on CoinPay's hosted checkout
+ * at a price A/B tested per visitor (src/pricing.ts). The door is held for
+ * HOLD_MS meanwhile. An admin can hide a door that breaks the rules
+ * (src/server.ts /api/v1/admin).
  */
+import { randomBytes } from 'node:crypto'
 import { CoinPay, CoinPayError, readWebhook, verifyWebhook } from '@profullstack/coinpay-onboard'
+import { badgeSnippet, type BadgeResult, type Net, normalizeHost, realNet, type Snippet, verifyBadge } from './badge.ts'
 import { CALENDARS, type Calendar, calendar, currentEdition, doorState, doorsOn, edition, type Edition, todayUtc } from './calendars.ts'
-import type { Booking, Store } from './db.ts'
+import type { Booking, BookingPath, LeaderRow, Store } from './db.ts'
 import { housePick, type HousePick } from './house.ts'
+import { type AbEvents, armFor, armPrice, CONTROL_ARM, emailUnit, noAb } from './pricing.ts'
 
 export const HOLD_MS = 60 * 60_000
+/** A free door whose badge goes missing is released this long after the first miss. */
+export const BADGE_GRACE_MS = 48 * 3_600_000
+/** The daily recheck looks at a door again once this much time has passed. */
+export const RECHECK_EVERY_MS = 23 * 3_600_000
 /** Doors can be booked up to this far ahead. */
 export const MAX_AHEAD_DAYS = 400
 
@@ -45,6 +54,28 @@ export type Config = {
   coinpay?: { apiKey: string; baseUrl?: string; webhookSecret?: string; fetch?: typeof fetch } | null
   mailer?: Mailer
   now?: () => number
+  /** Price A/B events (src/pricing.ts); default: none sent. */
+  ab?: AbEvents
+  /** DNS + fetch for the badge check (tests swap it). */
+  net?: Net
+}
+
+export type BookResult = {
+  bookingId: string
+  path: BookingPath
+  status: 'pending'
+  /** 0 for a badge booking. */
+  priceUsd: number
+  holdMinutes: number
+  door: string
+  /** Where the booker follows the booking (badge snippet, Verify badge, status). */
+  bookingUrl: string
+  /** paid: the CoinPay checkout. */
+  checkoutUrl?: string
+  sessionId?: string
+  /** badge: what to put on the site, and the endpoint that checks it. */
+  badge?: Snippet & { verifyUrl: string }
+  next: string
 }
 
 export type DoorView = {
@@ -53,6 +84,8 @@ export type DoorView = {
   state: 'open' | 'today' | 'locked'
   /** Future door: someone booked it (who stays a surprise). */
   taken: boolean
+  /** Free with a verified badge (always true); `price` is the price without one. */
+  freeWithBadge: true
   /** Open door: the product behind it. */
   product: PublicProduct | null
   /** Open door nobody booked: a house pick. */
@@ -69,7 +102,10 @@ export type CalendarSummary = {
   emoji: string
   category: string
   blurb: string
+  /** USD per door without the badge (A/B tested per visitor). */
   price: number
+  /** A door is free with a verified holi.days badge on your site. */
+  freeWithBadge: true
   doors: number
   year: number
   start: string
@@ -107,12 +143,24 @@ export class Service {
 
   now = () => (this.config.now ? this.config.now() : Date.now())
   today = () => todayUtc(new Date(this.now()))
+  ab = () => this.config.ab ?? noAb
 
   link(path: string) {
     return `${this.config.origin}${path}`
   }
 
-  summary(c: Calendar, e: Edition): CalendarSummary {
+  /** The price without the badge for a unit (visitor cookie or email hash); control when unknown. */
+  priceFor(unit?: string | null): { arm: string; price: number } {
+    const arm = unit ? armFor(unit) : CONTROL_ARM
+    return { arm, price: armPrice(arm) }
+  }
+
+  /** The booking page was shown to this unit: the A/B denominator. */
+  exposed(unit: string) {
+    this.ab().exposure(unit, this.priceFor(unit).arm)
+  }
+
+  summary(c: Calendar, e: Edition, price = armPrice(CONTROL_ARM)): CalendarSummary {
     const today = this.today()
     return {
       slug: c.slug,
@@ -120,7 +168,8 @@ export class Service {
       emoji: c.emoji,
       category: c.category,
       blurb: c.blurb,
-      price: c.price,
+      price,
+      freeWithBadge: true,
       doors: e.doors.length,
       year: e.year,
       start: e.start,
@@ -132,11 +181,11 @@ export class Service {
   }
 
   /** Every calendar, at its current or next edition, soonest first. */
-  calendars(): CalendarSummary[] {
+  calendars(price?: number): CalendarSummary[] {
     const today = this.today()
     return CALENDARS.map((c) => {
       const e = currentEdition(c, today)
-      return e ? this.summary(c, e) : null
+      return e ? this.summary(c, e, price) : null
     })
       .filter((x): x is CalendarSummary => !!x)
       .sort((a, b) => (a.running === b.running ? a.start.localeCompare(b.start) : a.running ? -1 : 1))
@@ -154,7 +203,7 @@ export class Service {
     return { name: b.name, url: b.url, tagline: b.tagline, description: b.description, logoUrl: b.logoUrl, highlights: b.highlights }
   }
 
-  doors(e: Edition): DoorView[] {
+  doors(e: Edition, price = armPrice(CONTROL_ARM)): DoorView[] {
     const today = this.today()
     const held = this.store.holders(e.calendar.slug, e.year, this.now())
     return e.doors.map((d) => {
@@ -167,19 +216,20 @@ export class Service {
         date: d.date,
         state,
         taken: !!b,
+        freeWithBadge: true,
         product: isOpen && live ? this.product(live) : null,
         house: isOpen && !live ? housePick(e.calendar.slug, e.year, d.n) : null,
-        price: e.calendar.price,
+        price,
         page: this.link(`/c/${e.calendar.slug}/${e.year}/${d.n}`),
       }
     })
   }
 
-  door(slug: string, year: number, n: number): { calendar: CalendarSummary; door: DoorView } {
+  door(slug: string, year: number, n: number, price?: number): { calendar: CalendarSummary; door: DoorView } {
     const e = this.edition(slug, year)
-    const door = this.doors(e).find((d) => d.n === n)
+    const door = this.doors(e, price).find((d) => d.n === n)
     if (!door) throw new InputError(`${e.calendar.name} ${year} has no door ${n}`)
-    return { calendar: this.summary(e.calendar, e), door }
+    return { calendar: this.summary(e.calendar, e, price), door }
   }
 
   /** Every door opening on a day (default today), with what is behind it. */
@@ -191,8 +241,13 @@ export class Service {
   }
 
   /**
-   * Hold a door and open a CoinPay checkout for it. The buyer pays on CoinPay's
-   * page in any coin (or PayPal); the webhook makes the door live.
+   * Hold a door for 60 minutes.
+   *
+   * badge (the default): free. The door goes live once the booker has clicked
+   * the link we email AND "Verify badge" has found a link to holi.days on their
+   * site. One free door per email and per website domain, across all calendars.
+   *
+   * paid: a CoinPay checkout at the unit's A/B price; the webhook makes it live.
    */
   async book(input: {
     calendar: string
@@ -205,11 +260,15 @@ export class Service {
     logoUrl?: string
     highlights?: string[] | string
     email: string
-    /** The site whose widget sent the buyer. */
+    /** The site whose widget or badge sent the buyer. */
     ref?: string
-  }): Promise<{ bookingId: string; checkoutUrl: string; sessionId: string; priceUsd: number; holdMinutes: number; door: string }> {
+    path?: BookingPath | string
+    /** The A/B unit (web: the visitor cookie). Default: a hash of the email. */
+    unit?: string
+  }): Promise<BookResult> {
+    const path: BookingPath = input.path === 'paid' ? 'paid' : 'badge'
     const cp = this.config.coinpay
-    if (!cp) throw new InputError('Booking is not open on this server yet.')
+    if (path === 'paid' && !cp) throw new InputError('Paid booking is not open on this server yet. Book it free with the badge instead.', 'path')
     const e = this.edition(input.calendar, Number(input.year))
     const d = e.doors.find((x) => x.n === Number(input.door))
     if (!d) throw new InputError(`${e.calendar.name} ${e.year} has no door ${input.door}`, 'door')
@@ -224,41 +283,67 @@ export class Service {
     const url = httpUrl(input.url, 'url')!
     const logoUrl = httpUrl(input.logoUrl, 'logoUrl', false)
     const email = validEmail(input.email)
-    if (!email) throw new InputError('Enter your email: the receipt goes there', 'email')
+    if (!email) throw new InputError('Enter your email: the confirmation goes there', 'email')
     const rawHighlights = Array.isArray(input.highlights) ? input.highlights : String(input.highlights ?? '').split('\n')
     const highlights = rawHighlights.map((h) => clip(h, 120)).filter(Boolean).slice(0, 3)
-    const held = this.store.hold(
-      {
-        calendar: e.calendar.slug,
-        year: e.year,
-        door: d.n,
-        date: d.date,
-        name,
-        url,
-        tagline,
-        description: clip(input.description, 600),
-        logoUrl,
-        highlights,
-        email,
-        priceUsd: e.calendar.price,
-        holdUntil: this.now() + HOLD_MS,
-        ref: cleanRef(input.ref),
-      },
-      this.now(),
-    )
-    if (!held) throw new InputError(`Door ${d.n} is taken. Pick another.`, 'door')
+    const domain = normalizeHost(new URL(url).hostname)
+    const unit = clip(input.unit, 80) || emailUnit(email)
+    const { arm, price } = this.priceFor(unit)
     const label = `${e.calendar.name} ${e.year}, door ${d.n} (${d.date})`
-    const client = new CoinPay({ token: cp.apiKey, base: cp.baseUrl, fetch: cp.fetch ?? fetch })
+    const ref = cleanRef(input.ref)
+    const base = {
+      calendar: e.calendar.slug,
+      year: e.year,
+      door: d.n,
+      date: d.date,
+      name,
+      url,
+      tagline,
+      description: clip(input.description, 600),
+      logoUrl,
+      highlights,
+      email,
+      holdUntil: this.now() + HOLD_MS,
+      ref: ref && ref !== domain ? ref : null,
+      arm,
+      unit,
+      domain,
+    }
+
+    if (path === 'badge') {
+      const token = randomBytes(18).toString('base64url')
+      const held = this.store.hold({ ...base, priceUsd: 0, path, confirmToken: token }, this.now(), { email, domain })
+      if (held === 'free-used')
+        throw new InputError(`${email} or ${domain} already has a free door (one per email and per website). You can book this one without the badge for $${price}.`, 'email')
+      if (!held) throw new InputError(`Door ${d.n} is taken. Pick another.`, 'door')
+      const snippet = badgeSnippet(this.config.origin, { slug: e.calendar.slug, year: e.year, name: e.calendar.name }, domain)
+      await this.mailConfirmBooking(held, label, token, snippet).catch((err) => console.error('[holidays] confirm mail', err))
+      return {
+        bookingId: held.id,
+        path,
+        status: 'pending',
+        priceUsd: 0,
+        holdMinutes: HOLD_MS / 60_000,
+        door: label,
+        bookingUrl: this.link(`/booked/${held.id}`),
+        badge: { ...snippet, verifyUrl: this.link(`/api/v1/bookings/${held.id}/verify-badge`) },
+        next: `Within ${HOLD_MS / 60_000} minutes: put the badge on ${domain} (home page or ${url}), then verify it (POST ${this.link(`/api/v1/bookings/${held.id}/verify-badge`)} or the button on ${this.link(`/booked/${held.id}`)}), and click the link we emailed to ${email}. The door goes live when both are done.`,
+      }
+    }
+
+    const held = this.store.hold({ ...base, priceUsd: price, path }, this.now())
+    if (!held || held === 'free-used') throw new InputError(`Door ${d.n} is taken. Pick another.`, 'door')
+    const client = new CoinPay({ token: cp!.apiKey, base: cp!.baseUrl, fetch: cp!.fetch ?? fetch })
     let session: any
     try {
       session = await client.createCheckoutSession({
-        amount: e.calendar.price,
+        amount: price,
         currency: 'USD',
         description: `holi.days: ${name} behind ${label}`,
         customerEmail: email,
         accountId: email,
         property: new URL(this.config.origin).hostname,
-        metadata: { booking_id: held.id, calendar: e.calendar.slug, year: e.year, door: d.n, product: 'door', ...(held.ref ? { ref: held.ref } : {}) },
+        metadata: { booking_id: held.id, calendar: e.calendar.slug, year: e.year, door: d.n, product: 'door', arm, ...(held.ref ? { ref: held.ref } : {}) },
         successUrl: this.link(`/booked/${held.id}`),
         cancelUrl: this.link(`/c/${e.calendar.slug}/${e.year}/${d.n}`),
         expiresInMinutes: HOLD_MS / 60_000,
@@ -272,7 +357,92 @@ export class Service {
       throw new Error('CoinPay returned no checkout session')
     }
     this.store.setSession(held.id, session.id)
-    return { bookingId: held.id, checkoutUrl: session.url, sessionId: session.id, priceUsd: e.calendar.price, holdMinutes: HOLD_MS / 60_000, door: label }
+    return {
+      bookingId: held.id,
+      path,
+      status: 'pending',
+      priceUsd: price,
+      holdMinutes: HOLD_MS / 60_000,
+      door: label,
+      bookingUrl: this.link(`/booked/${held.id}`),
+      checkoutUrl: session.url,
+      sessionId: session.id,
+      next: `Pay $${price} at ${session.url} within ${HOLD_MS / 60_000} minutes; the door goes live when the payment confirms.`,
+    }
+  }
+
+  /** The booker clicked the emailed link. Returns the booking (null for an unknown token). */
+  confirmBookingEmail(token: string): Booking | null {
+    const b = this.store.byConfirmToken(token)
+    if (!b) return null
+    if (b.status === 'pending' && b.holdUntil > this.now()) {
+      this.store.markEmailConfirmed(b.id, this.now())
+      this.tryGoLive(b.id)
+    }
+    return this.store.get(b.id)
+  }
+
+  /**
+   * "Verify badge": look for a link to holi.days on the booker's site. A held
+   * booking that passes (and has its email confirmed) goes live; a live one
+   * whose daily recheck was failing is restored.
+   */
+  async verifyBadge(bookingId: string): Promise<BadgeResult & { status: string; emailConfirmed: boolean }> {
+    const b = this.store.get(bookingId)
+    if (!b || b.path !== 'badge') throw new InputError('No such badge booking')
+    const lapsed = b.status === 'pending' && b.holdUntil <= this.now()
+    if (lapsed || (b.status !== 'pending' && b.status !== 'live')) throw new InputError(`This booking is ${lapsed ? 'expired' : b.status}. Book the door again.`)
+    const r = await verifyBadge(b.url, this.config.net ?? realNet, new URL(this.config.origin).hostname)
+    this.store.recordBadgeCheck({ bookingId: b.id, at: this.now(), kind: 'verify', ok: r.ok, detail: r.detail })
+    if (r.ok) {
+      const first = !b.badgeVerifiedAt
+      this.store.markBadgeVerified(b.id, this.now())
+      if (first && b.unit && b.arm) this.ab().event(b.unit, b.arm, 'badge_verified', `badge_verified:${b.id}`)
+      this.tryGoLive(b.id)
+    }
+    const now = this.store.get(b.id)!
+    return { ...r, status: now.status, emailConfirmed: !!now.emailConfirmedAt }
+  }
+
+  private tryGoLive(bookingId: string) {
+    if (!this.store.goLiveFree(bookingId, this.now())) return
+    const b = this.store.get(bookingId)!
+    if (b.unit && b.arm) this.ab().conversion(b.unit, b.arm, 'badge', b.id)
+    void this.mailBooked(b).catch((e) => console.error('[holidays] booked mail', e))
+  }
+
+  /**
+   * Keep free doors honest: each live badge door is checked about once a day
+   * until it opens, and once on its open date. A miss emails the booker and
+   * starts a 48 hour clock; still missing after that, the door is released.
+   */
+  async recheckBadges(): Promise<{ checked: number; failing: number; released: number }> {
+    const today = this.today()
+    const dayStart = Date.parse(`${today}T00:00:00Z`)
+    let checked = 0
+    let failing = 0
+    let released = 0
+    for (const b of this.store.liveBadgeDoors(today)) {
+      const last = b.badgeCheckedAt ?? 0
+      const due = this.now() - last >= RECHECK_EVERY_MS || (b.date === today && last < dayStart)
+      if (!due) continue
+      checked++
+      const r = await verifyBadge(b.url, this.config.net ?? realNet, new URL(this.config.origin).hostname)
+      this.store.recordBadgeCheck({ bookingId: b.id, at: this.now(), kind: 'recheck', ok: r.ok, detail: r.detail })
+      this.store.setBadgeRecheck(b.id, r.ok, this.now())
+      if (r.ok) continue
+      if (b.badgeFailingSince && this.now() - b.badgeFailingSince >= BADGE_GRACE_MS) {
+        this.store.setStatus(b.id, 'released')
+        this.store.recordBadgeCheck({ bookingId: b.id, at: this.now(), kind: 'recheck', ok: false, detail: 'released: badge missing for 48 hours' })
+        console.log(`[holidays] released ${b.id} (${b.calendar}/${b.year}/${b.door}, ${b.domain}): badge missing 48 h`)
+        released++
+        await this.mailBadge(b, 'released', r.detail).catch((e) => console.error('[holidays] badge mail', e))
+      } else {
+        failing++
+        if (!b.badgeFailingSince) await this.mailBadge(b, 'missing', r.detail).catch((e) => console.error('[holidays] badge mail', e))
+      }
+    }
+    return { checked, failing, released }
   }
 
   /**
@@ -307,7 +477,8 @@ export class Service {
           year: e.year,
           door: next.n,
           date: next.date,
-          price: c.price,
+          price: 0,
+          freeWithBadge: true,
           doorsLeft: free.length,
           bookUrl: this.link(`/book/${c.slug}/${e.year}/${next.n}${qs}`),
           calendarUrl: this.link(`/c/${c.slug}${qs}`),
@@ -318,22 +489,43 @@ export class Service {
     return scored.slice(0, Math.min(Math.max(1, limit), 12)).map((x) => x.offer)
   }
 
-  /** Where a booking stands (the success page and `holidays status`). */
+  /** Where a booking stands (the booking page, the API and `holidays status`). */
   booking(bookingId: string) {
     const b = this.store.get(bookingId)
     if (!b) return null
     const c = calendar(b.calendar)
+    const status = b.status === 'pending' && b.holdUntil < this.now() ? 'expired' : b.status
     return {
       id: b.id,
-      status: b.status === 'pending' && b.holdUntil < this.now() ? 'expired' : b.status,
+      status,
+      path: b.path,
       calendar: b.calendar,
       calendarName: c?.name ?? b.calendar,
       year: b.year,
       door: b.door,
       date: b.date,
       name: b.name,
+      url: b.url,
+      domain: b.domain,
       priceUsd: b.priceUsd,
+      holdUntil: new Date(b.holdUntil).toISOString(),
+      emailConfirmed: !!b.emailConfirmedAt,
+      badgeVerified: !!b.badgeVerifiedAt,
+      badgeFailingSince: b.badgeFailingSince ? new Date(b.badgeFailingSince).toISOString() : null,
+      badge: b.path === 'badge' && c ? badgeSnippet(this.config.origin, { slug: b.calendar, year: b.year, name: c.name }, b.domain) : null,
+      referrals: b.domain ? { ...this.store.referralStats(b.domain), leaderboard: this.link(`/leaderboard?ref=${encodeURIComponent(b.domain)}`) } : null,
       page: this.link(`/c/${b.calendar}/${b.year}/${b.door}`),
+    }
+  }
+
+  /** Top referrers this season (the current UTC year) and all time. Only sites with a booked door. */
+  leaderboard(limit = 50): { season: { label: string; since: string; rows: LeaderRow[] }; allTime: LeaderRow[]; about: string } {
+    const year = this.today().slice(0, 4)
+    const since = `${year}-01-01`
+    return {
+      season: { label: `${year} season`, since, rows: this.store.leaderboard(since, limit) },
+      allTime: this.store.leaderboard(null, limit),
+      about: 'Referred visits are unique visitors per day arriving with ?ref=<site> (the holi.days badge link). Referred bookings are confirmed doors whose booker first arrived from that site within 30 days. Only sites with a booked door are listed.',
     }
   }
 
@@ -357,15 +549,44 @@ export class Service {
       (ev.checkoutSessionId && this.store.bySession(ev.checkoutSessionId)) ||
       (typeof ev.metadata.booking_id === 'string' && this.store.get(ev.metadata.booking_id)) ||
       null
-    if (!b || !ev.paid) return { ok: true, settled: false }
+    if (!b || !ev.paid || b.path !== 'paid') return { ok: true, settled: false }
     const other = this.store.holder(b.calendar, b.year, b.door, this.now())
     if (other && other.id !== b.id) {
       console.error(`[holidays] paid booking ${b.id} lost door ${b.calendar}/${b.year}/${b.door} to ${other.id}: refund ${ev.paymentId}`)
       return { ok: true, settled: false }
     }
     const settled = this.store.settle(b.id, ev.paymentId || null, this.now())
-    if (settled) void this.mailBooked(b).catch((e) => console.error('[holidays] booked mail', e))
+    if (settled) {
+      if (b.unit && b.arm) {
+        this.ab().conversion(b.unit, b.arm, 'paid', b.id)
+        this.ab().revenue(b.unit, b.arm, b.priceUsd, b.id)
+      }
+      void this.mailBooked(b).catch((e) => console.error('[holidays] booked mail', e))
+    }
     return { ok: true, settled }
+  }
+
+  private async mailConfirmBooking(b: Booking, label: string, token: string, snippet: Snippet) {
+    const m = this.config.mailer
+    if (!m) return
+    const confirm = this.link(`/confirm-booking/${token}`)
+    const page = this.link(`/booked/${b.id}`)
+    const text = `Confirm your email to book ${b.name} behind ${label} on holi.days, free with our badge:\n\n${confirm}\n\nThen put the badge on ${b.domain} and click "Verify badge" on ${page}\n\nThe badge HTML:\n${snippet.html}\n\nThe door is held for ${HOLD_MS / 60_000} minutes. It goes live when your email is confirmed and the badge is found. If you did not ask for this, ignore it and the hold lapses.\n\nholi.days`
+    const html = `<p>Confirm your email to book <b>${esc(b.name)}</b> behind ${esc(label)} on holi.days, free with our badge:</p><p><a href="${esc(confirm)}"><b>Confirm my email</b></a></p><p>Then put the badge on ${esc(b.domain)} and click "Verify badge" on <a href="${esc(page)}">your booking page</a>.</p><pre style="white-space:pre-wrap;font-size:12px">${esc(snippet.html)}</pre><p>The door is held for ${HOLD_MS / 60_000} minutes. It goes live when your email is confirmed and the badge is found. If you did not ask for this, ignore it and the hold lapses.</p>`
+    await m(b.email, `Confirm your holi.days door: ${b.name}, ${label}`, html, text)
+  }
+
+  private async mailBadge(b: Booking, kind: 'missing' | 'released', detail: string) {
+    const m = this.config.mailer
+    if (!m) return
+    const c = calendar(b.calendar)
+    const label = `${c?.name ?? b.calendar} ${b.year}, door ${b.door} (${b.date})`
+    const page = this.link(`/booked/${b.id}`)
+    const text =
+      kind === 'missing'
+        ? `Our daily check could not find the holi.days badge link on ${b.domain}, which keeps ${b.name} behind ${label} free.\n\nWhat we saw: ${detail}\n\nPut the badge back within 48 hours and click "Verify badge" on ${page} (or wait for the next daily check). If it is still missing after 48 hours, the door is released.\n\nholi.days`
+        : `The holi.days badge link has been missing from ${b.domain} for 48 hours, so ${label} has been released and ${b.name} is no longer behind it.\n\nYou can book another door any time: ${this.link('/book')}\n\nholi.days`
+    await m(b.email, kind === 'missing' ? `Action needed: holi.days badge missing on ${b.domain}` : `Released: ${label}`, `<p>${esc(text).replace(/\n/g, '<br>')}</p>`, text)
   }
 
   private async mailBooked(b: Booking) {
@@ -373,7 +594,9 @@ export class Service {
     if (!m) return
     const c = calendar(b.calendar)
     const page = this.link(`/c/${b.calendar}/${b.year}/${b.door}`)
-    const text = `${b.name} is behind door ${b.door} of ${c?.name ?? b.calendar} ${b.year}.\n\nIt opens on ${b.date} at 00:00 UTC: ${page}\n\nTell your people to subscribe so they see it the morning it opens: ${this.link(`/c/${b.calendar}`)}\n\nholi.days`
+    const keep = b.path === 'badge' ? `\n\nThis door is free because of the holi.days badge on ${b.domain}. Keep it up until the door opens: we check daily, and a badge missing for 48 hours releases the door.` : ''
+    const board = b.domain ? `\n\nEvery visit and booking your badge sends us counts on the referral leaderboard: ${this.link(`/leaderboard?ref=${encodeURIComponent(b.domain)}`)}` : ''
+    const text = `${b.name} is behind door ${b.door} of ${c?.name ?? b.calendar} ${b.year}.\n\nIt opens on ${b.date} at 00:00 UTC: ${page}${keep}\n\nTell your people to subscribe so they see it the morning it opens: ${this.link(`/c/${b.calendar}`)}${board}\n\nholi.days`
     await m(b.email, `Booked: ${b.name} on ${c?.name ?? b.calendar}, door ${b.door}`, `<p>${esc(text).replace(/\n/g, '<br>')}</p>`, text)
   }
 
@@ -430,7 +653,9 @@ export type Offer = {
   year: number
   door: number
   date: string
+  /** 0: free with the holi.days badge. */
   price: number
+  freeWithBadge: true
   doorsLeft: number
   bookUrl: string
   calendarUrl: string

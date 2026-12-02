@@ -53,7 +53,8 @@ export function createMcpServer(api: Backend): McpServer {
     'book_door',
     {
       title: 'Book Door',
-      description: 'Put a product behind a future door. Holds the door for 60 minutes and returns a CoinPay checkout_url (any coin or PayPal) for a person to pay; the door goes live when paid. Check get_calendar first for free doors.',
+      description:
+        'Put a product behind a future door; holds it for 60 minutes. path "badge" (default) is free: it returns badge HTML/Markdown to put on the product website; then call verify_badge and the booker clicks the link emailed to them. Both within the hold and the door is live (one free door per email and per website; the badge must stay up until the door opens). path "paid" returns a CoinPay checkout_url at priceUsd (A/B tested per booker) for a person to pay. Check get_calendar first for free doors.',
       inputSchema: {
         slug,
         year,
@@ -64,13 +65,29 @@ export function createMcpServer(api: Backend): McpServer {
         description: z.string().max(600).optional(),
         logo_url: z.string().optional(),
         highlights: z.array(z.string().max(120)).max(3).optional(),
-        email: z.string().email().describe('Where the receipt and confirmation go'),
+        email: z.string().email().describe('Where the confirmation link (and receipt) go'),
+        path: z.enum(['badge', 'paid']).optional().describe('badge (default): free with the holi.days badge on the website. paid: CoinPay checkout'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    wrap((a: { slug: string; year: number; door: number; name: string; url: string; tagline: string; description?: string; logo_url?: string; highlights?: string[]; email: string }) =>
-      api.book({ calendar: a.slug, year: a.year, door: a.door, name: a.name, url: a.url, tagline: a.tagline, description: a.description, logoUrl: a.logo_url, highlights: a.highlights, email: a.email }),
+    wrap((a: { slug: string; year: number; door: number; name: string; url: string; tagline: string; description?: string; logo_url?: string; highlights?: string[]; email: string; path?: 'badge' | 'paid' }) =>
+      api.book({ calendar: a.slug, year: a.year, door: a.door, name: a.name, url: a.url, tagline: a.tagline, description: a.description, logoUrl: a.logo_url, highlights: a.highlights, email: a.email, path: a.path }),
     ),
+  )
+  server.registerTool(
+    'verify_badge',
+    {
+      title: 'Verify Badge',
+      description: "Check a badge booking's website for a link to holi.days (the home page and the exact URL booked). Pass + confirmed email = the door is live. Fail says what was not found; fix the page and call again.",
+      inputSchema: { booking_id: z.string().min(3) },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    wrap((a: { booking_id: string }) => api.verifyBadge(a.booking_id)),
+  )
+  server.registerTool(
+    'referral_leaderboard',
+    { title: 'Referral Leaderboard', description: 'Sites whose holi.days badge sends the most visitors and bookings, this season and all time. Only sites with a booked door are listed.', inputSchema: {}, annotations: READ },
+    wrap(() => api.leaderboard()),
   )
   server.registerTool(
     'booking_status',

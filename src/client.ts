@@ -2,7 +2,11 @@
  * The holi.days API, as used by the CLI, the TUI and the stdio MCP server.
  * HOLIDAYS_URL points it elsewhere (default https://holi.days.pit.world).
  */
-import type { CalendarSummary, DoorView } from './service.ts'
+import type { BadgeResult } from './badge.ts'
+import type { LeaderRow } from './db.ts'
+import type { BookResult, CalendarSummary, DoorView } from './service.ts'
+
+export type { BookResult }
 
 export type BookInput = {
   calendar: string
@@ -16,11 +20,34 @@ export type BookInput = {
   highlights?: string[]
   email: string
   ref?: string
+  /** badge (default): free with the holi.days badge on your site. paid: CoinPay checkout. */
+  path?: 'badge' | 'paid'
 }
 
-export type BookResult = { bookingId: string; checkoutUrl: string; sessionId: string; priceUsd: number; holdMinutes: number; door: string }
 export type DayRow = { calendar: CalendarSummary; door: DoorView }
-export type BookingStatus = { id: string; status: string; calendar: string; calendarName: string; year: number; door: number; date: string; name: string; priceUsd: number; page: string }
+export type BookingStatus = {
+  id: string
+  status: string
+  path: 'badge' | 'paid'
+  calendar: string
+  calendarName: string
+  year: number
+  door: number
+  date: string
+  name: string
+  url: string
+  domain: string | null
+  priceUsd: number
+  holdUntil: string
+  emailConfirmed: boolean
+  badgeVerified: boolean
+  badgeFailingSince: string | null
+  badge: { html: string; markdown: string; link: string; image: string } | null
+  referrals: (LeaderRow & { leaderboard: string }) | null
+  page: string
+}
+export type VerifyResult = BadgeResult & { status: string; emailConfirmed: boolean }
+export type Leaderboard = { season: { label: string; since: string; rows: LeaderRow[] }; allTime: LeaderRow[]; about: string }
 
 /** What every surface (MCP tools, CLI, TUI) needs. The server implements it locally; HolidaysClient over HTTP. */
 export interface Backend {
@@ -30,6 +57,8 @@ export interface Backend {
   day(date?: string): Promise<{ date: string; doors: DayRow[] }>
   book(input: BookInput): Promise<BookResult>
   booking(id: string): Promise<BookingStatus>
+  verifyBadge(id: string): Promise<VerifyResult>
+  leaderboard(): Promise<Leaderboard>
   subscribe(email: string, calendar: string): Promise<{ status: string }>
 }
 
@@ -63,6 +92,12 @@ export class HolidaysClient implements Backend {
   }
   booking(id: string) {
     return this.req<BookingStatus>(`/api/v1/bookings/${encodeURIComponent(id)}`)
+  }
+  verifyBadge(id: string) {
+    return this.req<VerifyResult>(`/api/v1/bookings/${encodeURIComponent(id)}/verify-badge`, { method: 'POST', body: '{}' })
+  }
+  leaderboard() {
+    return this.req<Leaderboard>('/api/leaderboard')
   }
   subscribe(email: string, calendar: string) {
     return this.req<{ status: string }>('/api/v1/subscribe', { method: 'POST', body: JSON.stringify({ email, calendar }) })
