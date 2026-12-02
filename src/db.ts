@@ -12,7 +12,10 @@
 import { Database } from 'bun:sqlite'
 import { randomBytes } from 'node:crypto'
 
-export type BookingStatus = 'pending' | 'live' | 'hidden' | 'expired'
+export type BookingStatus = 'pending' | 'live' | 'hidden' | 'expired' | 'released'
+
+/** badge: free, for a verified holi.days badge on the booker's site. paid: CoinPay at the A/B price. */
+export type BookingPath = 'badge' | 'paid'
 
 export type Booking = {
   id: string
@@ -34,9 +37,33 @@ export type Booking = {
   paymentId: string | null
   createdAt: number
   paidAt: number | null
-  /** The site whose widget sent the buyer (marketing-widgets), or null. */
+  /** The site whose widget or badge sent the buyer (first touch, 30 days), or null. */
   ref: string | null
+  path: BookingPath
+  /** Price A/B arm (src/pricing.ts) and the unit it was assigned to. */
+  arm: string | null
+  unit: string | null
+  /** The booker's website host, normalized (no www). */
+  domain: string | null
+  confirmToken: string | null
+  emailConfirmedAt: number | null
+  badgeVerifiedAt: number | null
+  badgeCheckedAt: number | null
+  /** The daily recheck first missed the badge here; released 48 h later unless restored. */
+  badgeFailingSince: number | null
 }
+
+export type HoldInput = Omit<Booking, 'id' | 'status' | 'checkoutSessionId' | 'paymentId' | 'createdAt' | 'paidAt' | 'ref' | 'path' | 'arm' | 'unit' | 'domain' | 'confirmToken' | 'emailConfirmedAt' | 'badgeVerifiedAt' | 'badgeCheckedAt' | 'badgeFailingSince'> & {
+  ref?: string | null
+  path?: BookingPath
+  arm?: string | null
+  unit?: string | null
+  domain?: string | null
+  confirmToken?: string | null
+}
+
+export type BadgeCheck = { bookingId: string; at: number; kind: 'verify' | 'recheck'; ok: boolean; detail: string }
+export type LeaderRow = { site: string; visits: number; bookings: number }
 
 export type Subscriber = { email: string; calendar: string; token: string; confirmed: boolean; createdAt: number }
 
@@ -79,6 +106,21 @@ export class Store {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (email, calendar)
       );
+      CREATE TABLE IF NOT EXISTS badge_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        booking_id TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        detail TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS badge_checks_booking ON badge_checks(booking_id, at);
+      CREATE TABLE IF NOT EXISTS referral_visits (
+        ref TEXT NOT NULL,
+        day TEXT NOT NULL,
+        visitor TEXT NOT NULL,
+        PRIMARY KEY (ref, day, visitor)
+      );
       CREATE TABLE IF NOT EXISTS sends (
         calendar TEXT NOT NULL,
         date TEXT NOT NULL,
@@ -88,7 +130,21 @@ export class Store {
       );
     `)
     const cols = (this.db.query('PRAGMA table_info(bookings)').all() as { name: string }[]).map((c) => c.name)
-    if (!cols.includes('ref')) this.db.exec('ALTER TABLE bookings ADD COLUMN ref TEXT')
+    const add: [string, string][] = [
+      ['ref', 'TEXT'],
+      ['path', "TEXT NOT NULL DEFAULT 'paid'"],
+      ['arm', 'TEXT'],
+      ['unit', 'TEXT'],
+      ['domain', 'TEXT'],
+      ['confirm_token', 'TEXT'],
+      ['email_confirmed_at', 'INTEGER'],
+      ['badge_verified_at', 'INTEGER'],
+      ['badge_checked_at', 'INTEGER'],
+      ['badge_failing_since', 'INTEGER'],
+    ]
+    for (const [col, type] of add) if (!cols.includes(col)) this.db.exec(`ALTER TABLE bookings ADD COLUMN ${col} ${type}`)
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS bookings_confirm ON bookings(confirm_token) WHERE confirm_token IS NOT NULL')
+    this.db.exec('CREATE INDEX IF NOT EXISTS bookings_ref ON bookings(ref)')
   }
 
   private row(r: any): Booking {
@@ -113,6 +169,15 @@ export class Store {
       createdAt: r.created_at,
       paidAt: r.paid_at,
       ref: r.ref ?? null,
+      path: r.path === 'badge' ? 'badge' : 'paid',
+      arm: r.arm ?? null,
+      unit: r.unit ?? null,
+      domain: r.domain ?? null,
+      confirmToken: r.confirm_token ?? null,
+      emailConfirmedAt: r.email_confirmed_at ?? null,
+      badgeVerifiedAt: r.badge_verified_at ?? null,
+      badgeCheckedAt: r.badge_checked_at ?? null,
+      badgeFailingSince: r.badge_failing_since ?? null,
     }
   }
 
@@ -135,16 +200,105 @@ export class Store {
   }
 
   /** Hold a door for a checkout. Returns null when someone else holds it. */
-  hold(b: Omit<Booking, 'id' | 'status' | 'checkoutSessionId' | 'paymentId' | 'createdAt' | 'paidAt' | 'ref'> & { ref?: string | null }, now = Date.now()): Booking | null {
-    const tx = this.db.transaction(() => {
+  /**
+   * Hold a door. Returns null when someone else holds it, and 'free-used' when
+   * `freeCheck` is given and that email or domain already has a free door.
+   */
+  hold(b: HoldInput, now = Date.now(), freeCheck?: { email: string; domain: string }): Booking | null | 'free-used' {
+    const tx = this.db.transaction((): Booking | null | 'free-used' => {
       if (this.holder(b.calendar, b.year, b.door, now)) return null
+      if (freeCheck && this.freeDoorFor(freeCheck.email, freeCheck.domain, now)) return 'free-used'
       const bid = id('bk')
       this.db
-        .query('INSERT INTO bookings (id, calendar, year, door, date, status, name, url, tagline, description, logo_url, highlights, email, price_usd, hold_until, created_at, ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(bid, b.calendar, b.year, b.door, b.date, 'pending', b.name, b.url, b.tagline, b.description, b.logoUrl, JSON.stringify(b.highlights), b.email, b.priceUsd, b.holdUntil, now, b.ref ?? null)
+        .query(
+          'INSERT INTO bookings (id, calendar, year, door, date, status, name, url, tagline, description, logo_url, highlights, email, price_usd, hold_until, created_at, ref, path, arm, unit, domain, confirm_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(bid, b.calendar, b.year, b.door, b.date, 'pending', b.name, b.url, b.tagline, b.description, b.logoUrl, JSON.stringify(b.highlights), b.email, b.priceUsd, b.holdUntil, now, b.ref ?? null, b.path ?? 'paid', b.arm ?? null, b.unit ?? null, b.domain ?? null, b.confirmToken ?? null)
       return this.get(bid)
     })
     return tx.immediate()
+  }
+
+  /** The free (badge) door this email or website domain already has: live, or held right now. */
+  freeDoorFor(email: string, domain: string, now = Date.now()): Booking | null {
+    const r = this.db
+      .query("SELECT * FROM bookings WHERE path = 'badge' AND (status = 'live' OR (status = 'pending' AND hold_until > ?)) AND (email = ? OR domain = ?) LIMIT 1")
+      .get(now, email, domain)
+    return r ? this.row(r) : null
+  }
+
+  byConfirmToken(token: string): Booking | null {
+    const r = this.db.query('SELECT * FROM bookings WHERE confirm_token = ?').get(token)
+    return r ? this.row(r) : null
+  }
+
+  markEmailConfirmed(bookingId: string, now = Date.now()): void {
+    this.db.query('UPDATE bookings SET email_confirmed_at = COALESCE(email_confirmed_at, ?) WHERE id = ?').run(now, bookingId)
+  }
+
+  markBadgeVerified(bookingId: string, now = Date.now()): void {
+    this.db.query('UPDATE bookings SET badge_verified_at = COALESCE(badge_verified_at, ?), badge_checked_at = ?, badge_failing_since = NULL WHERE id = ?').run(now, now, bookingId)
+  }
+
+  /** A held badge booking with both checks done goes live. False if not ready, lapsed or already live. */
+  goLiveFree(bookingId: string, now = Date.now()): boolean {
+    return (
+      this.db
+        .query("UPDATE bookings SET status = 'live', paid_at = ? WHERE id = ? AND path = 'badge' AND status = 'pending' AND hold_until > ? AND email_confirmed_at IS NOT NULL AND badge_verified_at IS NOT NULL")
+        .run(now, bookingId, now).changes > 0
+    )
+  }
+
+  /** Live badge doors that have not opened yet, or open today: the daily recheck's list. */
+  liveBadgeDoors(today: string): Booking[] {
+    return this.db.query("SELECT * FROM bookings WHERE path = 'badge' AND status = 'live' AND date >= ? ORDER BY date").all(today).map((r) => this.row(r))
+  }
+
+  recordBadgeCheck(c: BadgeCheck): void {
+    this.db.query('INSERT INTO badge_checks (booking_id, at, kind, ok, detail) VALUES (?, ?, ?, ?, ?)').run(c.bookingId, c.at, c.kind, c.ok ? 1 : 0, c.detail.slice(0, 500))
+  }
+
+  badgeChecks(bookingId: string): BadgeCheck[] {
+    return this.db
+      .query('SELECT * FROM badge_checks WHERE booking_id = ? ORDER BY at, id')
+      .all(bookingId)
+      .map((r: any) => ({ bookingId: r.booking_id, at: r.at, kind: r.kind, ok: !!r.ok, detail: r.detail }))
+  }
+
+  /** The recheck's outcome: ok clears a failing streak; a miss starts one (kept if already started). */
+  setBadgeRecheck(bookingId: string, ok: boolean, now = Date.now()): void {
+    if (ok) this.db.query('UPDATE bookings SET badge_checked_at = ?, badge_failing_since = NULL WHERE id = ?').run(now, bookingId)
+    else this.db.query('UPDATE bookings SET badge_checked_at = ?, badge_failing_since = COALESCE(badge_failing_since, ?) WHERE id = ?').run(now, now, bookingId)
+  }
+
+  // ------------------------------------------------------------ referrals
+
+  /** One visit per visitor per ref per UTC day. True when it was new. */
+  recordVisit(ref: string, day: string, visitor: string): boolean {
+    return this.db.query('INSERT OR IGNORE INTO referral_visits (ref, day, visitor) VALUES (?, ?, ?)').run(ref, day, visitor).changes > 0
+  }
+
+  /**
+   * Referrers ranked by referred bookings, then visits. Only sites with a live
+   * booked door are listed, so arbitrary ?ref strings never get published.
+   * `sinceDay` (YYYY-MM-DD) counts visits and bookings from that day on. A
+   * site's own booking never counts as one it referred.
+   */
+  leaderboard(sinceDay: string | null = null, limit = 50): LeaderRow[] {
+    const sites = (this.db.query("SELECT DISTINCT domain FROM bookings WHERE status = 'live' AND domain IS NOT NULL").all() as { domain: string }[]).map((r) => r.domain)
+    return sites
+      .map((s) => this.referralStats(s, sinceDay))
+      .filter((r) => r.visits > 0 || r.bookings > 0)
+      .sort((a, b) => b.bookings - a.bookings || b.visits - a.visits || a.site.localeCompare(b.site))
+      .slice(0, limit)
+  }
+
+  /** One site's referral numbers, listed or not. */
+  referralStats(site: string, sinceDay: string | null = null): LeaderRow {
+    const sinceMs = sinceDay ? Date.parse(`${sinceDay}T00:00:00Z`) : 0
+    const visits = (this.db.query('SELECT COUNT(*) n FROM referral_visits WHERE ref = ? AND day >= ?').get(site, sinceDay ?? '') as any).n
+    const bookings = (this.db.query("SELECT COUNT(*) n FROM bookings WHERE ref = ? AND status = 'live' AND created_at >= ? AND (domain IS NULL OR domain != ?)").get(site, sinceMs, site) as any).n
+    return { site, visits, bookings }
   }
 
   get(bookingId: string): Booking | null {

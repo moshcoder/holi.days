@@ -154,6 +154,19 @@ legend { font-weight: 700; padding: 0 6px; }
 .err { color: #dc2626; font-weight: 600; font-size: 0.88rem; }
 .err.block { background: color-mix(in srgb, #dc2626 12%, transparent); padding: 10px 14px; border-radius: 10px; }
 
+/* badge, booking steps, leaderboard */
+.badge-block { display: grid; gap: 8px; }
+.badge-block label { display: grid; gap: 4px; font-weight: 600; }
+.badge-block textarea { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; resize: vertical; }
+.badge-block img { vertical-align: middle; }
+section.panel { margin: 18px 0; max-width: 680px; }
+.steps li { margin: 6px 0; }
+.steps li.done { color: var(--live); }
+table.board { width: 100%; border-collapse: collapse; margin: 8px 0 20px; }
+table.board th, table.board td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+table.board td:nth-child(n+3), table.board th:nth-child(n+3) { text-align: right; font-variant-numeric: tabular-nums; }
+table.board tr.mine { background: color-mix(in srgb, var(--accent) 12%, transparent); font-weight: 700; }
+
 .message { max-width: 640px; margin: 40px auto; }
 .prose { max-width: 720px; }
 .site-footer { max-width: 1120px; margin: 0 auto; padding: 20px 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.88rem; }
