@@ -14,6 +14,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { type Context, Hono } from 'hono'
 import { getCookie, setCookie } from 'hono/cookie'
 import { badgeSvg, normalizeHost } from './badge.ts'
+import { fetchSiteInfo } from './siteinfo.ts'
 import { CALENDARS, calendar, edition } from './calendars.ts'
 import type { Backend, BookInput } from './client.ts'
 import { Store } from './db.ts'
@@ -99,6 +100,7 @@ function limiter(max: number, windowMs: number) {
 const clientIp = (c: Context) => c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || c.req.header('x-real-ip') || 'local'
 
 export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
+  const siteLimit = limiter(60, 60 * 60_000)
   const app = new Hono()
   const api = localBackend(svc)
   const formLimit = limiter(20, 60 * 60_000)
@@ -189,7 +191,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
 
   // ------------------------------------------------------------ booking (web)
   app.get('/book', (c) => page(c, html.bookPickPage(svc.calendars(visitorPrice(c).price))))
-  const bookForm = (c: Context, slug: string, year?: number, n?: number) => {
+  const bookForm = async (c: Context, slug: string, year?: number, n?: number) => {
     try {
       const e = svc.edition(slug, year)
       // A widget link can prefill: ?ref=<site>&url=&name=&tagline=
@@ -197,6 +199,17 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
       for (const k of ['ref', 'url', 'name', 'tagline']) {
         const v = c.req.query(k)
         if (v) pre[k] = v.slice(0, 200)
+      }
+      // The site that sent them is usually the one they want a door for: read what it says about
+      // itself and fill the form. Anything the link already gave wins; a slow site just leaves it empty.
+      const site = pre.url || (pre.ref ? `https://${normalizeHost(pre.ref)}/` : '')
+      if (site && !isBot(c.req.header('user-agent'))) {
+        const info = await fetchSiteInfo(site, { net: svc.config.net, timeoutMs: 3000 })
+        if (info) {
+          pre.url ||= info.url
+          for (const k of ['name', 'tagline', 'description', 'logoUrl'] as const) if (!pre[k] && info[k]) pre[k] = info[k]
+          pre.autofilled = site
+        } else pre.url ||= site
       }
       // The A/B exposure: this page is where the price is shown and chosen.
       const v = visitorPrice(c, true)
@@ -308,6 +321,14 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   }
   // Reads price doors for the caller's visitor cookie when there is one, else at the control price.
   const apiFor = (c: Context) => localBackend(svc, visitorId(c, false))
+  // What a website says about itself (title, description, icon), for the booking form's autofill.
+  app.get('/api/v1/site-info', async (c) => {
+    if (!siteLimit(clientIp(c))) return c.json({ error: 'Too many lookups from here. Wait a few minutes.' }, 429)
+    const url = (c.req.query('url') ?? '').slice(0, 300)
+    if (!url) return c.json({ error: 'url is required' }, 400)
+    const info = await fetchSiteInfo(url, { net: svc.config.net })
+    return info ? c.json(info) : c.json({ error: 'Could not read that site. Fill the form in by hand.' }, 404)
+  })
   app.get('/api/v1/calendars', (c) => json(c, async () => ({ calendars: await apiFor(c).calendars() })))
   app.get('/api/v1/calendars/:slug', (c) => json(c, () => apiFor(c).calendar(c.req.param('slug'), c.req.query('year') ? Number(c.req.query('year')) : undefined)))
   app.get('/api/v1/calendars/:slug/:year{\\d{4}}/doors/:n{\\d+}', (c) => json(c, () => apiFor(c).door(c.req.param('slug'), Number(c.req.param('year')), Number(c.req.param('n')))))

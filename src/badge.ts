@@ -120,7 +120,7 @@ export type BadgeResult = { ok: boolean; detail: string; pages: PageCheck[] }
 export class FetchRefused extends Error {}
 
 /** Fetch one page within the booker's domain, guarded. Returns the final URL and body text. */
-async function guardedGet(start: string, allowed: string, net: Net, deadline: number): Promise<{ url: string; status: number; body: string }> {
+export async function guardedGet(start: string, allowed: string, net: Net, deadline: number): Promise<{ url: string; status: number; body: string }> {
   let url = new URL(start)
   for (let hop = 0; ; hop++) {
     if (url.protocol !== 'https:') throw new FetchRefused(`${url.href} is not https`)

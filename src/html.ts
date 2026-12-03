@@ -236,6 +236,8 @@ export function bookFormPage(
   const v = (k: string) => esc(values[k] ?? '')
   const errFor = (f: string) => (error?.field === f ? `<span class="err">${esc(error.message)}</span>` : '')
   const snippet = badgeSnippet(ORIGIN, { slug: c.slug, year: c.year, name: c.name }, null)
+  // The door asked for, when it is still free; otherwise the first free one, so one is always picked.
+  const pick = free.some((d) => d.n === chosen) ? chosen : free[0]?.n
   return layout({
     title: `Book a door: ${c.name} ${c.year} · holi.days`,
     description: `Put your product behind a door of ${c.name} ${c.year}: free with the holi.days badge on your site.`,
@@ -246,35 +248,42 @@ export function bookFormPage(
 <p class="muted">${free.length} of ${c.doors} left · doors open 00:00 UTC on their date</p>
 ${error && !error.field ? `<p class="err block">${esc(error.message)}</p>` : ''}
 ${error?.field === 'path' ? `<p class="err block">${esc(error.message)}</p>` : ''}
-<section class="panel">
-  <h2>The free way: show our badge</h2>
-  <p>Put this badge on your website (the one you enter below) and keep it there until your door opens. We check it when you book and once a day after that. One free door per email and per website.</p>
-  ${badgeBlock(snippet, '<p class="small muted">After you book, your booking page gives you this snippet with your own domain filled in, so every visit it sends counts for you on the <a href="/leaderboard">referral leaderboard</a>.</p>')}
-</section>
-${free.length ? `<form method="post" action="/book" class="book-form">
+${free.length ? `<div class="book-grid">
+<form method="post" action="/book" class="book-form" data-autofill>
   <input type="hidden" name="calendar" value="${esc(c.slug)}">
   <input type="hidden" name="year" value="${c.year}">
   ${values.ref ? `<input type="hidden" name="ref" value="${v('ref')}">` : ''}
+  <label class="site-field">Your website <small>(where the badge goes; we read it to fill in the rest)</small> ${errFor('url')}
+    <span class="site-row"><input name="url" type="url" inputmode="url" required placeholder="https://yoursite.com" value="${v('url')}" autocomplete="url"><button type="button" class="btn ghost small" data-fetch-site>Fill from site</button></span>
+    <span class="autofill-status small muted" role="status">${values.autofilled ? `Filled in from ${esc(new URL(values.url || 'https://x').hostname)}. Check it and change anything.` : ''}</span>
+  </label>
   <fieldset><legend>Your door</legend>
     <div class="door-pick">${doors
       .map((d) => {
         const ok = d.state === 'locked' && !d.taken
-        const checked = ok && (chosen === d.n || (!chosen && d.n === free[0]!.n))
+        const checked = ok && d.n === pick
         return `<label class="pick${ok ? '' : ' off'}"><input type="radio" name="door" value="${d.n}"${ok ? '' : ' disabled'}${checked ? ' checked' : ''}><span><b>${d.n}</b><small>${fmtDate(d.date)}</small></span></label>`
       })
       .join('')}</div>${errFor('door')}
   </fieldset>
-  <label>Product name ${errFor('name')}<input name="name" maxlength="60" required value="${v('name')}"></label>
-  <label>Website <small>(where the badge goes)</small> ${errFor('url')}<input name="url" required placeholder="https://" value="${v('url')}"></label>
+  <div class="two">
+    <label>Product name ${errFor('name')}<input name="name" maxlength="60" required value="${v('name')}"></label>
+    <label class="logo-field">Logo URL <small>(optional, square works best)</small> ${errFor('logoUrl')}<span class="logo-row"><img class="logo-preview" alt="" ${values.logoUrl ? `src="${v('logoUrl')}"` : 'hidden'} width="40" height="40" referrerpolicy="no-referrer"><input name="logoUrl" type="url" placeholder="https://…/logo.png" value="${v('logoUrl')}"></span></label>
+  </div>
   <label>Tagline <small>(one line, 100 characters)</small> ${errFor('tagline')}<input name="tagline" maxlength="100" required value="${v('tagline')}"></label>
   <label>Description <small>(optional, 600 characters)</small><textarea name="description" maxlength="600" rows="4">${v('description')}</textarea></label>
-  <label>Logo URL <small>(optional, square works best)</small> ${errFor('logoUrl')}<input name="logoUrl" placeholder="https://…/logo.png" value="${v('logoUrl')}"></label>
   <label>Highlights <small>(optional, up to three, one per line)</small><textarea name="highlights" rows="3">${v('highlights')}</textarea></label>
-  <label>Your email <small>(we email a confirmation link; never shown)</small> ${errFor('email')}<input type="email" name="email" required value="${v('email')}"></label>
+  <label>Your email <small>(we email a confirmation link; never shown)</small> ${errFor('email')}<input type="email" name="email" required autocomplete="email" value="${v('email')}"></label>
   <p class="small muted">By booking you agree to the <a href="/rules">rules</a>. We hold the door for an hour: confirm your email and verify the badge in that time${opts.coinpay ? ', or pay' : ''}.</p>
-  <p><button class="btn" name="path" value="badge">Book this door free</button>
+  <p class="actions"><button class="btn" name="path" value="badge">Book this door free</button>
   ${opts.coinpay ? `<button class="btn ghost" name="path" value="paid">No badge: pay $${c.price}</button>` : `<span class="small muted">Paying $${c.price} instead of showing the badge is not open yet.</span>`}</p>
-</form>` : '<p>Every door on this edition is booked. <a href="/book">Pick another calendar.</a></p>'}`,
+</form>
+<aside class="panel badge-panel">
+  <h2>Free with our badge</h2>
+  <p>Put this badge on your website and keep it there until your door opens. We check it when you book and once a day after that. One free door per email and per website.</p>
+  ${badgeBlock(snippet, '<p class="small muted">After you book, your booking page gives you this snippet with your own domain filled in, so every visit it sends counts for you on the <a href="/leaderboard">referral leaderboard</a>.</p>')}
+</aside>
+</div>` : '<p>Every door on this edition is booked. <a href="/book">Pick another calendar.</a></p>'}`,
   })
 }
 

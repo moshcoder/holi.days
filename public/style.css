@@ -172,3 +172,24 @@ table.board tr.mine { background: color-mix(in srgb, var(--accent) 12%, transpar
 .site-footer { max-width: 1120px; margin: 0 auto; padding: 20px 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.88rem; }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* booking page: the form beside the badge card (0.4.0) */
+.book-grid { display: grid; gap: 24px; align-items: start; margin-top: 18px; }
+@media (min-width: 960px) {
+  .book-grid { grid-template-columns: minmax(0, 1fr) 340px; }
+  .badge-panel { position: sticky; top: 16px; }
+}
+.book-grid .book-form { max-width: none; }
+.badge-panel h2 { font-size: 1.15rem; }
+.badge-panel textarea { min-height: 4.5em; }
+.book-form .two { display: grid; gap: 14px; }
+@media (min-width: 640px) { .book-form .two { grid-template-columns: 1fr 1fr; } }
+.site-field { padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.site-row, .logo-row { display: flex; gap: 8px; align-items: center; }
+.site-row input { flex: 1; font-size: 1.05rem; }
+.btn.small { padding: 8px 12px; font-size: 0.88rem; white-space: nowrap; }
+.autofill-status { font-weight: 400; min-height: 1.2em; }
+.logo-preview { flex: none; width: 40px; height: 40px; border-radius: 10px; object-fit: cover; border: 1px solid var(--line); background: var(--bg); }
+.logo-preview[hidden] { display: none; }
+.book-form .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.book-form textarea { resize: vertical; }
