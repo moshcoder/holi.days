@@ -19,6 +19,7 @@ export type BookInput = {
   logoUrl?: string
   highlights?: string[]
   email: string
+  /** Who sent the booker: a site host, or a personal waitlist referral ref `<code>.<site>` (referral discount on a paid door). */
   ref?: string
   /** badge (default): free with the holi.days badge on your site. paid: CoinPay checkout. */
   path?: 'badge' | 'paid'
@@ -37,7 +38,12 @@ export type BookingStatus = {
   name: string
   url: string
   domain: string | null
+  /** USD due (after the referral discount, when there is one). */
   priceUsd: number
+  /** A referred paid booking: the list price and what came off it. */
+  listPriceUsd?: number
+  discountPct?: number
+  discountUsd?: number
   holdUntil: string
   emailConfirmed: boolean
   badgeVerified: boolean

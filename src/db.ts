@@ -8,9 +8,15 @@
  * subscribers  one row per email per calendar, confirmed by a link.
  * sends        which calendar-day emails have gone out, so a restart never
  *              sends twice.
+ * referral_commissions
+ *              the referral ledger: one row per paid booking that came through
+ *              a personal referral link (src/referrals.ts). `pending` until the
+ *              payment confirms, then `owed`, then `paid` with a payout
+ *              reference, or `void` when the sale is undone before the payout.
  */
 import { Database } from 'bun:sqlite'
 import { randomBytes } from 'node:crypto'
+import type { Commission, CommissionStatus } from './referrals.ts'
 
 export type BookingStatus = 'pending' | 'live' | 'hidden' | 'expired' | 'released'
 
@@ -61,6 +67,10 @@ export type HoldInput = Omit<Booking, 'id' | 'status' | 'checkoutSessionId' | 'p
   domain?: string | null
   confirmToken?: string | null
 }
+
+/** The ledger row to open with a hold: a paid booking that came through a personal referral link. */
+export type CommissionInput = Pick<Commission, 'code' | 'site' | 'listCents' | 'discountCents' | 'paidCents' | 'commissionCents' | 'commissionPct' | 'discountPct'>
+export type OwedRow = { code: string; site: string; bookings: number; owedCents: number }
 
 export type BadgeCheck = { bookingId: string; at: number; kind: 'verify' | 'recheck'; ok: boolean; detail: string }
 export type LeaderRow = { site: string; visits: number; bookings: number }
@@ -128,6 +138,27 @@ export class Store {
         at INTEGER NOT NULL,
         PRIMARY KEY (calendar, date)
       );
+      CREATE TABLE IF NOT EXISTS referral_commissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        booking_id TEXT NOT NULL UNIQUE,
+        code TEXT NOT NULL,
+        site TEXT NOT NULL,
+        list_cents INTEGER NOT NULL,
+        discount_cents INTEGER NOT NULL,
+        paid_cents INTEGER NOT NULL,
+        commission_cents INTEGER NOT NULL,
+        commission_pct INTEGER NOT NULL,
+        discount_pct INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at INTEGER NOT NULL,
+        confirmed_at INTEGER,
+        paid_at INTEGER,
+        voided_at INTEGER,
+        void_reason TEXT,
+        payout_ref TEXT
+      );
+      CREATE INDEX IF NOT EXISTS referral_commissions_status ON referral_commissions(status);
+      CREATE INDEX IF NOT EXISTS referral_commissions_code ON referral_commissions(code, site);
     `)
     const cols = (this.db.query('PRAGMA table_info(bookings)').all() as { name: string }[]).map((c) => c.name)
     const add: [string, string][] = [
@@ -204,7 +235,7 @@ export class Store {
    * Hold a door. Returns null when someone else holds it, and 'free-used' when
    * `freeCheck` is given and that email or domain already has a free door.
    */
-  hold(b: HoldInput, now = Date.now(), freeCheck?: { email: string; domain: string }): Booking | null | 'free-used' {
+  hold(b: HoldInput, now = Date.now(), freeCheck?: { email: string; domain: string }, commission?: CommissionInput | null): Booking | null | 'free-used' {
     const tx = this.db.transaction((): Booking | null | 'free-used' => {
       if (this.holder(b.calendar, b.year, b.door, now)) return null
       if (freeCheck && this.freeDoorFor(freeCheck.email, freeCheck.domain, now)) return 'free-used'
@@ -214,6 +245,10 @@ export class Store {
           'INSERT INTO bookings (id, calendar, year, door, date, status, name, url, tagline, description, logo_url, highlights, email, price_usd, hold_until, created_at, ref, path, arm, unit, domain, confirm_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .run(bid, b.calendar, b.year, b.door, b.date, 'pending', b.name, b.url, b.tagline, b.description, b.logoUrl, JSON.stringify(b.highlights), b.email, b.priceUsd, b.holdUntil, now, b.ref ?? null, b.path ?? 'paid', b.arm ?? null, b.unit ?? null, b.domain ?? null, b.confirmToken ?? null)
+      if (commission)
+        this.db
+          .query('INSERT INTO referral_commissions (booking_id, code, site, list_cents, discount_cents, paid_cents, commission_cents, commission_pct, discount_pct, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+          .run(bid, commission.code, commission.site, commission.listCents, commission.discountCents, commission.paidCents, commission.commissionCents, commission.commissionPct, commission.discountPct, 'pending', now)
       return this.get(bid)
     })
     return tx.immediate()
@@ -315,16 +350,34 @@ export class Store {
     this.db.query('UPDATE bookings SET checkout_session_id = ? WHERE id = ?').run(sessionId, bookingId)
   }
 
-  /** Paid: the door is theirs. Returns false when it was already settled. */
+  /**
+   * Paid: the door is theirs, and the referral commission on it (if any) is now
+   * owed. One transaction; returns false when it was already settled, so a
+   * webhook delivered twice changes nothing the second time.
+   */
   settle(bookingId: string, paymentId: string | null, now = Date.now()): boolean {
-    const r = this.db
-      .query("UPDATE bookings SET status = 'live', paid_at = ?, payment_id = COALESCE(?, payment_id) WHERE id = ? AND status IN ('pending', 'expired')")
-      .run(now, paymentId, bookingId)
-    return r.changes > 0
+    const tx = this.db.transaction((): boolean => {
+      const r = this.db
+        .query("UPDATE bookings SET status = 'live', paid_at = ?, payment_id = COALESCE(?, payment_id) WHERE id = ? AND status IN ('pending', 'expired')")
+        .run(now, paymentId, bookingId)
+      if (!r.changes) return false
+      this.db.query("UPDATE referral_commissions SET status = 'owed', confirmed_at = ? WHERE booking_id = ? AND status = 'pending'").run(now, bookingId)
+      return true
+    })
+    return tx.immediate()
   }
 
-  setStatus(bookingId: string, status: BookingStatus): boolean {
-    return this.db.query('UPDATE bookings SET status = ? WHERE id = ?').run(status, bookingId).changes > 0
+  /**
+   * Set a booking's status. Anything but live or pending (hidden, released,
+   * expired) also voids its referral commission, unless that was already paid out.
+   */
+  setStatus(bookingId: string, status: BookingStatus, now = Date.now()): boolean {
+    const tx = this.db.transaction((): boolean => {
+      const ok = this.db.query('UPDATE bookings SET status = ? WHERE id = ?').run(status, bookingId).changes > 0
+      if (ok && status !== 'live' && status !== 'pending') this.voidCommission(bookingId, status, now)
+      return ok
+    })
+    return tx.immediate()
   }
 
   /** Live bookings whose door opens on `date`. */
@@ -352,6 +405,83 @@ export class Store {
     const cal = (this.db.query("SELECT COUNT(DISTINCT calendar) n FROM bookings WHERE status = 'live'").get() as any).n
     const subs = (this.db.query('SELECT COUNT(DISTINCT email) n FROM subscribers WHERE confirmed = 1').get() as any).n
     return { live, calendarsBooked: cal, subscribers: subs }
+  }
+
+  // ------------------------------------------------------------ referral ledger
+
+  private commissionRow(r: any): Commission {
+    return {
+      id: r.id,
+      bookingId: r.booking_id,
+      code: r.code,
+      site: r.site,
+      listCents: r.list_cents,
+      discountCents: r.discount_cents,
+      paidCents: r.paid_cents,
+      commissionCents: r.commission_cents,
+      commissionPct: r.commission_pct,
+      discountPct: r.discount_pct,
+      status: r.status,
+      createdAt: r.created_at,
+      confirmedAt: r.confirmed_at ?? null,
+      paidAt: r.paid_at ?? null,
+      voidedAt: r.voided_at ?? null,
+      voidReason: r.void_reason ?? null,
+      payoutRef: r.payout_ref ?? null,
+    }
+  }
+
+  commission(id: number): Commission | null {
+    const r = this.db.query('SELECT * FROM referral_commissions WHERE id = ?').get(id)
+    return r ? this.commissionRow(r) : null
+  }
+
+  commissionFor(bookingId: string): Commission | null {
+    const r = this.db.query('SELECT * FROM referral_commissions WHERE booking_id = ?').get(bookingId)
+    return r ? this.commissionRow(r) : null
+  }
+
+  /** Ledger rows, newest first, each with the buyer's email so a payer can rule out a self-referral. */
+  commissions({ status, code, site, limit = 200 }: { status?: CommissionStatus; code?: string; site?: string; limit?: number } = {}): (Commission & { buyerEmail: string | null })[] {
+    const where: string[] = []
+    const args: (string | number)[] = []
+    if (status) where.push('c.status = ?'), args.push(status)
+    if (code) where.push('c.code = ?'), args.push(code)
+    if (site) where.push('c.site = ?'), args.push(site)
+    const rows = this.db
+      .query(`SELECT c.*, b.email AS buyer_email FROM referral_commissions c LEFT JOIN bookings b ON b.id = c.booking_id ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY c.created_at DESC, c.id DESC LIMIT ?`)
+      .all(...args, Math.min(Math.max(1, Math.floor(limit) || 200), 1000))
+    return rows.map((r: any) => ({ ...this.commissionRow(r), buyerEmail: r.buyer_email ?? null }))
+  }
+
+  /** What we owe each referral code on each site, largest first. */
+  owedByCode(): OwedRow[] {
+    return (this.db
+      .query("SELECT code, site, COUNT(*) AS bookings, SUM(commission_cents) AS owed_cents FROM referral_commissions WHERE status = 'owed' GROUP BY code, site ORDER BY owed_cents DESC, code, site")
+      .all() as any[]).map((r) => ({ code: r.code, site: r.site, bookings: r.bookings, owedCents: r.owed_cents }))
+  }
+
+  /** One owed row is paid out. False when it is not owed (pending, void, or paid already). */
+  markCommissionPaid(id: number, payoutRef: string, now = Date.now()): boolean {
+    return this.db.query("UPDATE referral_commissions SET status = 'paid', paid_at = ?, payout_ref = ? WHERE id = ? AND status = 'owed'").run(now, payoutRef, id).changes > 0
+  }
+
+  /** Every owed row of one code on one site is paid out in one payment. Returns the rows it marked. */
+  markCodePaid(code: string, site: string, payoutRef: string, now = Date.now()): Commission[] {
+    const tx = this.db.transaction((): Commission[] => {
+      const ids = (this.db.query("SELECT id FROM referral_commissions WHERE code = ? AND site = ? AND status = 'owed' ORDER BY id").all(code, site) as { id: number }[]).map((r) => r.id)
+      return ids.filter((id) => this.markCommissionPaid(id, payoutRef, now)).map((id) => this.commission(id)!)
+    })
+    return tx.immediate()
+  }
+
+  /** The sale was undone before the payout. False when there is no row, or it is paid or void already. */
+  voidCommission(bookingId: string, reason: string, now = Date.now()): boolean {
+    return (
+      this.db
+        .query("UPDATE referral_commissions SET status = 'void', voided_at = ?, void_reason = ? WHERE booking_id = ? AND status IN ('pending', 'owed')")
+        .run(now, reason.slice(0, 80), bookingId).changes > 0
+    )
   }
 
   // ------------------------------------------------------------ subscribers

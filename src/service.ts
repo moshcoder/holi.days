@@ -20,6 +20,7 @@ import { CALENDARS, type Calendar, calendar, currentEdition, doorState, doorsOn,
 import type { Booking, BookingPath, LeaderRow, Store } from './db.ts'
 import { housePick, type HousePick } from './house.ts'
 import { type AbEvents, armFor, armPrice, CONTROL_ARM, emailUnit, noAb } from './pricing.ts'
+import { clampPct, DEFAULT_COMMISSION_PCT, DEFAULT_DISCOUNT_PCT, normalizeEmail, parseReferral, type PersonalRef, publicTerms, quote, type Referrer, referralPrice, type ReferralPrice, type ReferralTerms, usd } from './referrals.ts'
 
 export const HOLD_MS = 60 * 60_000
 /** A free door whose badge goes missing is released this long after the first miss. */
@@ -58,14 +59,29 @@ export type Config = {
   ab?: AbEvents
   /** DNS + fetch for the badge check (tests swap it). */
   net?: Net
+  /** The paid referral programme (src/referrals.ts). Unset: 20% commission, 10% discount, any site. */
+  referral?: Partial<ReferralTerms> & {
+    /** Who owns a code, when that can be looked up: drops unknown codes and refuses self-referral. */
+    referrer?: Referrer
+  }
 }
+
+/** A price to show: the list price, and the referral price when a personal referral link applies. */
+export type Pricing = { price: number; referralPrice?: ReferralPrice | null }
+const pricing = (p: number | Pricing | undefined): Pricing => (typeof p === 'number' ? { price: p } : (p ?? { price: armPrice(CONTROL_ARM) }))
+const withReferral = (p: { referralPrice?: ReferralPrice | null }) => (p.referralPrice ? { referralPrice: p.referralPrice } : {})
 
 export type BookResult = {
   bookingId: string
   path: BookingPath
   status: 'pending'
-  /** 0 for a badge booking. */
+  /** USD due. 0 for a badge booking; after the referral discount for a referred paid one. */
   priceUsd: number
+  /** paid: the A/B list price before any discount. */
+  listPriceUsd?: number
+  /** paid with a personal referral link: the percentage and the USD taken off. */
+  discountPct?: number
+  discountUsd?: number
   holdMinutes: number
   door: string
   /** Where the booker follows the booking (badge snippet, Verify badge, status). */
@@ -90,7 +106,10 @@ export type DoorView = {
   product: PublicProduct | null
   /** Open door nobody booked: a house pick. */
   house: HousePick | null
+  /** USD without the badge: the A/B list price. */
   price: number
+  /** Present when the caller came through a personal referral link: what a paid door costs them. */
+  referralPrice?: ReferralPrice
   page: string
 }
 
@@ -102,8 +121,10 @@ export type CalendarSummary = {
   emoji: string
   category: string
   blurb: string
-  /** USD per door without the badge (A/B tested per visitor). */
+  /** USD per door without the badge (A/B tested per visitor): the list price. */
   price: number
+  /** Present when the caller came through a personal referral link: what a paid door costs them. */
+  referralPrice?: ReferralPrice
   /** A door is free with a verified holi.days badge on your site. */
   freeWithBadge: true
   doors: number
@@ -155,13 +176,39 @@ export class Service {
     return { arm, price: armPrice(arm) }
   }
 
+  /** The programme's numbers in force: config, else the defaults, clamped. */
+  terms(): ReferralTerms {
+    const r = this.config.referral
+    return { commissionPct: clampPct(r?.commissionPct, DEFAULT_COMMISSION_PCT), discountPct: clampPct(r?.discountPct, DEFAULT_DISCOUNT_PCT), sites: r?.sites?.length ? r.sites : null }
+  }
+
+  /** What anyone may read about the programme (GET /api/v1/referral-terms). */
+  referralTerms() {
+    return publicTerms(this.terms(), { paidBookingOpen: !!this.config.coinpay })
+  }
+
+  /** The code and site of a personal referral ref (`<code>.<site>`), or null: a bare site ref, our own host, or the programme off. */
+  personalRef(ref: string | null | undefined): PersonalRef | null {
+    const t = this.terms()
+    if (!t.commissionPct && !t.discountPct) return null
+    const p = parseReferral(cleanRef(ref), t.sites)
+    return p && p.site !== new URL(this.config.origin).hostname ? p : null
+  }
+
+  /** What a unit sees: its A/B list price, and the referral price when `ref` is a personal referral link. */
+  pricingFor(unit?: string | null, ref?: string | null): Pricing & { arm: string } {
+    const { arm, price } = this.priceFor(unit)
+    return { arm, price, referralPrice: this.personalRef(ref) ? referralPrice(price, this.terms().discountPct) : null }
+  }
+
   /** The booking page was shown to this unit: the A/B denominator. */
   exposed(unit: string) {
     this.ab().exposure(unit, this.priceFor(unit).arm)
   }
 
-  summary(c: Calendar, e: Edition, price = armPrice(CONTROL_ARM)): CalendarSummary {
+  summary(c: Calendar, e: Edition, p?: number | Pricing): CalendarSummary {
     const today = this.today()
+    const { price, ...rest } = pricing(p)
     return {
       slug: c.slug,
       name: c.name,
@@ -169,6 +216,7 @@ export class Service {
       category: c.category,
       blurb: c.blurb,
       price,
+      ...withReferral(rest),
       freeWithBadge: true,
       doors: e.doors.length,
       year: e.year,
@@ -181,7 +229,7 @@ export class Service {
   }
 
   /** Every calendar, at its current or next edition, soonest first. */
-  calendars(price?: number): CalendarSummary[] {
+  calendars(price?: number | Pricing): CalendarSummary[] {
     const today = this.today()
     return CALENDARS.map((c) => {
       const e = currentEdition(c, today)
@@ -203,8 +251,9 @@ export class Service {
     return { name: b.name, url: b.url, tagline: b.tagline, description: b.description, logoUrl: b.logoUrl, highlights: b.highlights }
   }
 
-  doors(e: Edition, price = armPrice(CONTROL_ARM)): DoorView[] {
+  doors(e: Edition, p?: number | Pricing): DoorView[] {
     const today = this.today()
+    const { price, ...rest } = pricing(p)
     const held = this.store.holders(e.calendar.slug, e.year, this.now())
     return e.doors.map((d) => {
       const state = doorState(d.date, today)
@@ -220,12 +269,13 @@ export class Service {
         product: isOpen && live ? this.product(live) : null,
         house: isOpen && !live ? housePick(e.calendar.slug, e.year, d.n) : null,
         price,
+        ...withReferral(rest),
         page: this.link(`/c/${e.calendar.slug}/${e.year}/${d.n}`),
       }
     })
   }
 
-  door(slug: string, year: number, n: number, price?: number): { calendar: CalendarSummary; door: DoorView } {
+  door(slug: string, year: number, n: number, price?: number | Pricing): { calendar: CalendarSummary; door: DoorView } {
     const e = this.edition(slug, year)
     const door = this.doors(e, price).find((d) => d.n === n)
     if (!door) throw new InputError(`${e.calendar.name} ${year} has no door ${n}`)
@@ -248,6 +298,10 @@ export class Service {
    * site. One free door per email and per website domain, across all calendars.
    *
    * paid: a CoinPay checkout at the unit's A/B price; the webhook makes it live.
+   * With a personal referral ref (`<code>.<site>`) the buyer pays the list price
+   * less the referral discount, and a ledger row opens for the referrer's
+   * commission (src/referrals.ts). A badge door is free either way: no discount,
+   * no commission.
    */
   async book(input: {
     calendar: string
@@ -314,7 +368,7 @@ export class Service {
       const token = randomBytes(18).toString('base64url')
       const held = this.store.hold({ ...base, priceUsd: 0, path, confirmToken: token }, this.now(), { email, domain })
       if (held === 'free-used')
-        throw new InputError(`${email} or ${domain} already has a free door (one per email and per website). You can book this one without the badge for $${price}.`, 'email')
+        throw new InputError(`${email} or ${domain} already has a free door (one per email and per website). You can book this one without the badge for ${usd(quote(price * 100, this.personalRef(base.ref) ? this.terms() : { discountPct: 0, commissionPct: 0 }).paidCents)}.`, 'email')
       if (!held) throw new InputError(`Door ${d.n} is taken. Pick another.`, 'door')
       const snippet = badgeSnippet(this.config.origin, { slug: e.calendar.slug, year: e.year, name: e.calendar.name }, domain)
       await this.mailConfirmBooking(held, label, token, snippet).catch((err) => console.error('[holidays] confirm mail', err))
@@ -331,29 +385,48 @@ export class Service {
       }
     }
 
-    const held = this.store.hold({ ...base, priceUsd: price, path }, this.now())
+    // The referral split, in cents. A self-referral or a code its site does not know pays the list price.
+    const terms = this.terms()
+    let personal = this.personalRef(base.ref)
+    let selfReferral = false
+    if (personal && this.config.referral?.referrer) {
+      const asked = personal
+      try {
+        const owner = await this.config.referral.referrer(asked.code, asked.site)
+        if (!owner) personal = null
+        else if (normalizeEmail(owner.email) === normalizeEmail(email)) {
+          personal = null
+          selfReferral = true
+        }
+      } catch (err) {
+        console.error(`[holidays] referrer lookup ${asked.code}.${asked.site}`, err)
+      }
+    }
+    const q = quote(price * 100, personal ? terms : { discountPct: 0, commissionPct: 0 })
+    const due = q.paidCents / 100
+    const held = this.store.hold({ ...base, priceUsd: due, path }, this.now(), undefined, personal ? { ...personal, ...q } : null)
     if (!held || held === 'free-used') throw new InputError(`Door ${d.n} is taken. Pick another.`, 'door')
     const client = new CoinPay({ token: cp!.apiKey, base: cp!.baseUrl, fetch: cp!.fetch ?? fetch })
     let session: any
     try {
       session = await client.createCheckoutSession({
-        amount: price,
+        amount: due,
         currency: 'USD',
         description: `holi.days: ${name} behind ${label}`,
         customerEmail: email,
         accountId: email,
         property: new URL(this.config.origin).hostname,
-        metadata: { booking_id: held.id, calendar: e.calendar.slug, year: e.year, door: d.n, product: 'door', arm, ...(held.ref ? { ref: held.ref } : {}) },
+        metadata: { booking_id: held.id, calendar: e.calendar.slug, year: e.year, door: d.n, product: 'door', arm, ...(held.ref ? { ref: held.ref } : {}), ...(personal ? { referral_code: personal.code, referral_site: personal.site, list_price: price, discount_pct: q.discountPct } : {}) },
         successUrl: this.link(`/booked/${held.id}`),
         cancelUrl: this.link(`/c/${e.calendar.slug}/${e.year}/${d.n}`),
         expiresInMinutes: HOLD_MS / 60_000,
       })
     } catch (err) {
-      this.store.setStatus(held.id, 'expired')
+      this.store.setStatus(held.id, 'expired', this.now())
       throw new Error(`CoinPay said ${err instanceof CoinPayError ? err.status : 'error'}: ${(err as Error).message.slice(0, 200)}`)
     }
     if (!session?.id || !session.url) {
-      this.store.setStatus(held.id, 'expired')
+      this.store.setStatus(held.id, 'expired', this.now())
       throw new Error('CoinPay returned no checkout session')
     }
     this.store.setSession(held.id, session.id)
@@ -361,13 +434,15 @@ export class Service {
       bookingId: held.id,
       path,
       status: 'pending',
-      priceUsd: price,
+      priceUsd: due,
+      listPriceUsd: price,
+      ...(q.discountCents ? { discountPct: q.discountPct, discountUsd: q.discountCents / 100 } : {}),
       holdMinutes: HOLD_MS / 60_000,
       door: label,
       bookingUrl: this.link(`/booked/${held.id}`),
       checkoutUrl: session.url,
       sessionId: session.id,
-      next: `Pay $${price} at ${session.url} within ${HOLD_MS / 60_000} minutes; the door goes live when the payment confirms.`,
+      next: `Pay ${usd(q.paidCents)}${q.discountCents ? ` (${usd(q.listCents)} less the ${q.discountPct}% referral discount of ${usd(q.discountCents)})` : ''} at ${session.url} within ${HOLD_MS / 60_000} minutes; the door goes live when the payment confirms.${selfReferral ? ' That referral link is your own, so it carries no discount and no commission.' : ''}`,
     }
   }
 
@@ -432,7 +507,7 @@ export class Service {
       this.store.setBadgeRecheck(b.id, r.ok, this.now())
       if (r.ok) continue
       if (b.badgeFailingSince && this.now() - b.badgeFailingSince >= BADGE_GRACE_MS) {
-        this.store.setStatus(b.id, 'released')
+        this.store.setStatus(b.id, 'released', this.now())
         this.store.recordBadgeCheck({ bookingId: b.id, at: this.now(), kind: 'recheck', ok: false, detail: 'released: badge missing for 48 hours' })
         console.log(`[holidays] released ${b.id} (${b.calendar}/${b.year}/${b.door}, ${b.domain}): badge missing 48 h`)
         released++
@@ -494,6 +569,7 @@ export class Service {
     const b = this.store.get(bookingId)
     if (!b) return null
     const c = calendar(b.calendar)
+    const com = b.path === 'paid' ? this.store.commissionFor(b.id) : null
     const status = b.status === 'pending' && b.holdUntil < this.now() ? 'expired' : b.status
     return {
       id: b.id,
@@ -508,6 +584,7 @@ export class Service {
       url: b.url,
       domain: b.domain,
       priceUsd: b.priceUsd,
+      ...(com && com.discountCents ? { listPriceUsd: com.listCents / 100, discountPct: com.discountPct, discountUsd: com.discountCents / 100 } : {}),
       holdUntil: new Date(b.holdUntil).toISOString(),
       emailConfirmed: !!b.emailConfirmedAt,
       badgeVerified: !!b.badgeVerifiedAt,
@@ -533,8 +610,12 @@ export class Service {
    * CoinPay's webhook (`X-CoinPay-Signature: t=..,v1=..` over the raw body). Paid
    * settles the booking once; a late payment for an expired hold still settles
    * when the door is free, else it is left for a refund.
+   *
+   * Referral commission: the settle that makes the door live also moves its
+   * ledger row from pending to owed, in one transaction, so a second delivery
+   * does nothing. A refund event, or a payment that lost its door, voids it.
    */
-  webhook(raw: string, header: string | undefined): { ok: boolean; status?: number; settled?: boolean } {
+  webhook(raw: string, header: string | undefined): { ok: boolean; status?: number; settled?: boolean; voided?: boolean } {
     const cp = this.config.coinpay
     if (!cp?.webhookSecret || !header) return { ok: false, status: 401 }
     if (!verifyWebhook(raw, header, cp.webhookSecret, this.now())) return { ok: false, status: 401 }
@@ -549,10 +630,16 @@ export class Service {
       (ev.checkoutSessionId && this.store.bySession(ev.checkoutSessionId)) ||
       (typeof ev.metadata.booking_id === 'string' && this.store.get(ev.metadata.booking_id)) ||
       null
+    if (b && b.path === 'paid' && isRefund(ev)) {
+      const voided = this.store.voidCommission(b.id, 'refunded', this.now())
+      if (!voided && this.store.commissionFor(b.id)?.status === 'paid') console.error(`[holidays] booking ${b.id} was refunded after its referral commission was paid out: recover it by hand`)
+      return { ok: true, settled: false, voided }
+    }
     if (!b || !ev.paid || b.path !== 'paid') return { ok: true, settled: false }
     const other = this.store.holder(b.calendar, b.year, b.door, this.now())
     if (other && other.id !== b.id) {
       console.error(`[holidays] paid booking ${b.id} lost door ${b.calendar}/${b.year}/${b.door} to ${other.id}: refund ${ev.paymentId}`)
+      this.store.voidCommission(b.id, 'lost-door', this.now())
       return { ok: true, settled: false }
     }
     const settled = this.store.settle(b.id, ev.paymentId || null, this.now())
@@ -660,6 +747,13 @@ export type Offer = {
   bookUrl: string
   calendarUrl: string
 }
+
+/**
+ * A CoinPay event that takes a payment back. The installed
+ * @profullstack/coinpay-onboard names no refund event, so this reads the type
+ * and status loosely ("payment.refunded", "refund.completed", status "refunded").
+ */
+export const isRefund = (ev: { type: string; status: string }) => /refund/i.test(ev.type) || /^refund/i.test(ev.status)
 
 /** A referring site, kept short and to host characters. */
 export const cleanRef = (s: unknown): string | null => {

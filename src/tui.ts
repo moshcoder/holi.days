@@ -6,6 +6,7 @@
  */
 import { createApp } from '@profullstack/hqtui'
 import type { Backend, DayRow } from './client.ts'
+import { priceLabel } from './referrals.ts'
 import type { CalendarSummary, DoorView } from './service.ts'
 
 export type TuiState = {
@@ -73,7 +74,7 @@ export async function runTui(api: Backend & { base?: string }): Promise<void> {
     })
     if (s.open) {
       const { calendar: c, doors } = s.open
-      ui.panel({ title: `${c.start} → ${c.end} · free with the badge, $${c.price} without` }, (b: any) => {
+      ui.panel({ title: `${c.start} → ${c.end} · free with the badge, ${priceLabel(c)} without` }, (b: any) => {
         for (const d of doors) {
           const p = d.product ?? d.house
           const what = d.state === 'locked' ? (d.taken ? 'booked' : 'free') : `${p!.name}${d.house ? ' (house pick)' : ''}: ${p!.tagline}`

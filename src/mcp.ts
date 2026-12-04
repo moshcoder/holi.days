@@ -54,7 +54,7 @@ export function createMcpServer(api: Backend): McpServer {
     {
       title: 'Book Door',
       description:
-        'Put a product behind a future door; holds it for 60 minutes. path "badge" (default) is free: it returns badge HTML/Markdown to put on the product website; then call verify_badge and the booker clicks the link emailed to them. Both within the hold and the door is live (one free door per email and per website; the badge must stay up until the door opens). path "paid" returns a CoinPay checkout_url at priceUsd (A/B tested per booker) for a person to pay. Check get_calendar first for free doors.',
+        'Put a product behind a future door; holds it for 60 minutes. path "badge" (default) is free: it returns badge HTML/Markdown to put on the product website; then call verify_badge and the booker clicks the link emailed to them. Both within the hold and the door is live (one free door per email and per website; the badge must stay up until the door opens). path "paid" returns a CoinPay checkout_url at priceUsd (A/B tested per booker) for a person to pay. With ref set to a personal waitlist referral ref ("<code>.<site>") a paid door costs less: the answer gives listPriceUsd, discountPct, discountUsd and priceUsd (the amount due). Check get_calendar first for free doors.',
       inputSchema: {
         slug,
         year,
@@ -67,11 +67,12 @@ export function createMcpServer(api: Backend): McpServer {
         highlights: z.array(z.string().max(120)).max(3).optional(),
         email: z.string().email().describe('Where the confirmation link (and receipt) go'),
         path: z.enum(['badge', 'paid']).optional().describe('badge (default): free with the holi.days badge on the website. paid: CoinPay checkout'),
+        ref: z.string().max(120).optional().describe('Who sent the booker: a site host, or a personal waitlist referral ref "<code>.<site>" (referral discount on a paid door)'),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    wrap((a: { slug: string; year: number; door: number; name: string; url: string; tagline: string; description?: string; logo_url?: string; highlights?: string[]; email: string; path?: 'badge' | 'paid' }) =>
-      api.book({ calendar: a.slug, year: a.year, door: a.door, name: a.name, url: a.url, tagline: a.tagline, description: a.description, logoUrl: a.logo_url, highlights: a.highlights, email: a.email, path: a.path }),
+    wrap((a: { slug: string; year: number; door: number; name: string; url: string; tagline: string; description?: string; logo_url?: string; highlights?: string[]; email: string; path?: 'badge' | 'paid'; ref?: string }) =>
+      api.book({ calendar: a.slug, year: a.year, door: a.door, name: a.name, url: a.url, tagline: a.tagline, description: a.description, logoUrl: a.logo_url, highlights: a.highlights, email: a.email, path: a.path, ref: a.ref }),
     ),
   )
   server.registerTool(
@@ -91,7 +92,7 @@ export function createMcpServer(api: Backend): McpServer {
   )
   server.registerTool(
     'booking_status',
-    { title: 'Booking Status', description: 'Whether a booking is pending payment, live, expired or hidden.', inputSchema: { booking_id: z.string().min(3) }, annotations: READ },
+    { title: 'Booking Status', description: 'Whether a booking is pending payment, live, expired or hidden. priceUsd is the amount due; a referred paid booking also has listPriceUsd, discountPct and discountUsd.', inputSchema: { booking_id: z.string().min(3) }, annotations: READ },
     wrap((a: { booking_id: string }) => api.booking(a.booking_id)),
   )
   server.registerTool(
