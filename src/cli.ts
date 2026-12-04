@@ -6,7 +6,7 @@
  *   holidays today [YYYY-MM-DD]   doors opening on a day
  *   holidays show <slug> [year]   one calendar, door by door
  *   holidays door <slug> <year> <n>
- *   holidays book <slug> <year> <door> --name N --url U --tagline T --email E [--description D] [--logo URL] [--highlight H]...
+ *   holidays book <slug> <year> <door> --name N --url U --tagline T --email E [--description D] [--logo URL] [--highlight H]... [--paid] [--ref R]
  *   holidays verify <booking-id>
  *   holidays leaderboard
  *   holidays status <booking-id>
@@ -16,6 +16,7 @@
  * --json prints raw JSON. HOLIDAYS_URL points at another server.
  */
 import { type Backend, HolidaysClient } from './client.ts'
+import { priceLabel } from './referrals.ts'
 import { VERSION } from './version.ts'
 
 const HELP = `holidays ${VERSION}: advent-style calendars for every holiday (holi.days.pit.world)
@@ -26,9 +27,11 @@ const HELP = `holidays ${VERSION}: advent-style calendars for every holiday (hol
   holidays show <slug> [year]       one calendar, door by door
   holidays door <slug> <year> <n>   one door
   holidays book <slug> <year> <door> --name N --url U --tagline T --email E
-                [--description D] [--logo URL] [--highlight H]... [--paid]
+                [--description D] [--logo URL] [--highlight H]... [--paid] [--ref R]
                                     hold a door: free with the badge (prints it),
-                                    or --paid for a CoinPay checkout link
+                                    or --paid for a CoinPay checkout link.
+                                    --ref <code>.<site> is a personal referral
+                                    link: a paid door costs less
   holidays verify <booking-id>      check the badge on your site
   holidays status <booking-id>      is it live?
   holidays leaderboard              top referrers
@@ -103,7 +106,7 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
         const v = await api.calendar(args[0], args[1] ? Number(args[1]) : undefined)
         out(v, () => {
           const c = v.calendar
-          line(`${c.emoji} ${c.name} ${c.year}: ${c.start} → ${c.end}, free with the badge or $${c.price}/door without\n${c.blurb}\n`)
+          line(`${c.emoji} ${c.name} ${c.year}: ${c.start} → ${c.end}, free with the badge or ${priceLabel(c)}/door without\n${c.blurb}\n`)
           for (const d of v.doors) {
             const p = d.product ?? d.house
             line(`  ${String(d.n).padStart(2)}  ${d.date}  ${d.state === 'locked' ? (d.taken ? 'booked' : `free, book: holidays book ${c.slug} ${c.year} ${d.n} …`) : `${p!.name}${d.house ? ' (house pick)' : ''}`}`)
@@ -119,7 +122,7 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
           const d = v.door
           const p = d.product ?? d.house
           line(`${v.calendar.emoji} ${v.calendar.name} ${v.calendar.year}, door ${d.n} (${d.date})`)
-          if (d.state === 'locked') line(d.taken ? 'Booked. Opens 00:00 UTC on its date.' : `Available: free with the badge, or $${d.price} without`)
+          if (d.state === 'locked') line(d.taken ? 'Booked. Opens 00:00 UTC on its date.' : `Available: free with the badge, or ${priceLabel(d)} without`)
           else line(`${p!.name}: ${p!.tagline}\n${p!.url}`)
           line(d.page)
         })
@@ -139,10 +142,11 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
           highlights: all('highlight'),
           email: flag('email') ?? '',
           path: has('paid') ? 'paid' : 'badge',
+          ref: flag('ref'),
         })
         out(r, () =>
           r.checkoutUrl
-            ? line(`Held ${r.door} for ${r.holdMinutes} minutes. Pay $${r.priceUsd} here (any coin or PayPal):\n${r.checkoutUrl}\n\nThen: holidays status ${r.bookingId}`)
+            ? line(`Held ${r.door} for ${r.holdMinutes} minutes. Pay $${r.priceUsd}${r.discountUsd ? ` ($${r.listPriceUsd} less the ${r.discountPct}% referral discount of $${r.discountUsd})` : ''} here (any coin or PayPal):\n${r.checkoutUrl}\n\nThen: holidays status ${r.bookingId}`)
             : line(`Held ${r.door} for ${r.holdMinutes} minutes, free with the badge.\n\n1. Put this on your site:\n${r.badge!.html}\n\n2. holidays verify ${r.bookingId}\n3. Click the link we emailed you.\n\nBoth done within the hold and the door is live: ${r.bookingUrl}`),
         )
         return 0

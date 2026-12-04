@@ -8,6 +8,7 @@ import { pitFooter } from './pit-footer.ts'
 import { ringFooter } from './ring-footer.ts'
 import { badgeSnippet, type Snippet } from './badge.ts'
 import type { LeaderRow } from './db.ts'
+import { priceLabel, type ReferralPrice, usd } from './referrals.ts'
 import { type CalendarSummary, type DoorView, esc } from './service.ts'
 import { VERSION } from './version.ts'
 
@@ -66,6 +67,16 @@ ${pitFooter()}
 </body>
 </html>`
 }
+
+/** The price without the badge as the visitor should read it: "$9", or the referral price and what it is off. */
+const price = (p: { price: number; referralPrice?: ReferralPrice | null }) => esc(priceLabel(p))
+/** The amount due for a paid door, alone: "$8.10". */
+const due = (p: { price: number; referralPrice?: ReferralPrice | null }) => esc(usd(Math.round((p.referralPrice?.price ?? p.price) * 100)))
+/** Original price, discount and amount due, spelled out once on the pages where someone decides to pay. */
+const referralNote = (p: { referralPrice?: ReferralPrice | null }) =>
+  p.referralPrice
+    ? `<p class="flash">You came through a referral link, so a paid door is ${p.referralPrice.discountPct}% off: ${esc(usd(Math.round(p.referralPrice.listPrice * 100)))} less ${esc(usd(Math.round(p.referralPrice.discount * 100)))} is <b>${esc(usd(Math.round(p.referralPrice.price * 100)))}</b> due. Doors with the badge stay free.</p>`
+    : ''
 
 const calCard = (c: CalendarSummary) => `
 <a class="cal-card${c.running ? ' running' : ''}" href="/c/${esc(c.slug)}">
@@ -157,7 +168,7 @@ export function calendarPage(c: CalendarSummary, doors: DoorView[], years: numbe
   </div>
   <div class="panel">
     <h2>Put your product behind a door</h2>
-    <p class="muted">${free ? `${free} door${free === 1 ? '' : 's'} left` : 'Every door is booked'}. Free with the holi.days badge on your site, or $${c.price} without it. You pick the exact day.</p>
+    <p class="muted">${free ? `${free} door${free === 1 ? '' : 's'} left` : 'Every door is booked'}. Free with the holi.days badge on your site, or ${price(c)} without it. You pick the exact day.</p>
     ${free ? `<a class="btn" href="/book/${esc(c.slug)}/${c.year}">Pick a door</a>` : ''}
   </div>
 </section>`,
@@ -172,7 +183,7 @@ export function doorPage(c: CalendarSummary, d: DoorView): string {
   <p class="door-big-n">${d.n}</p>
   <p>Opens <b>${longDate(d.date)}</b> at 00:00 UTC.</p>
   <p class="countdown" data-opens="${esc(d.date)}T00:00:00Z"></p>
-  ${d.taken ? '<p class="muted">Someone has booked this door. What is behind it is a surprise.</p>' : `<p><a class="btn" href="/book/${esc(c.slug)}/${c.year}/${d.n}">Book this door free</a></p><p class="muted small">Free with the holi.days badge on your site, or $${d.price} without it.</p>`}
+  ${d.taken ? '<p class="muted">Someone has booked this door. What is behind it is a surprise.</p>' : `<p><a class="btn" href="/book/${esc(c.slug)}/${c.year}/${d.n}">Book this door free</a></p><p class="muted small">Free with the holi.days badge on your site, or ${price(d)} without it.</p>`}
 </div>`
   } else {
     const p = d.product
@@ -209,7 +220,7 @@ export function bookPickPage(cals: CalendarSummary[]): string {
     description: 'Put your product behind a door of any holiday calendar. You pick the day; it opens to every visitor and subscriber that morning.',
     path: '/book',
     body: `<h1>Book a door</h1>
-<p class="lede">Pick a calendar, then the exact day. Your product sits behind that door: on the calendar page, the door page, the RSS and .ics feeds, the API, and the morning email to that calendar's subscribers. <b>Free with the holi.days badge on your site</b>, or $${cals[0]?.price ?? 49} per door without it.</p>
+<p class="lede">Pick a calendar, then the exact day. Your product sits behind that door: on the calendar page, the door page, the RSS and .ics feeds, the API, and the morning email to that calendar's subscribers. <b>Free with the holi.days badge on your site</b>, or ${cals[0] ? price(cals[0]) : '$49'} per door without it.</p>
 <div class="cal-grid">${cals.map((c) => calCard(c).replace(`href="/c/${esc(c.slug)}"`, `href="/book/${esc(c.slug)}"`)).join('')}</div>`,
   })
 }
@@ -244,7 +255,8 @@ export function bookFormPage(
     path: `/book/${c.slug}/${c.year}`,
     body: `<p class="crumbs"><a href="/book">Book a door</a> / ${esc(c.emoji)} ${esc(c.name)} ${c.year}</p>
 <h1>Book a door on ${esc(c.name)} ${c.year}</h1>
-<p class="lede"><b>Free with our badge</b>, or $${c.price} without it${opts.coinpay ? '' : ' (paid checkout opens soon)'}.</p>
+<p class="lede"><b>Free with our badge</b>, or ${price(c)} without it${opts.coinpay ? '' : ' (paid checkout opens soon)'}.</p>
+${referralNote(c)}
 <p class="muted">${free.length} of ${c.doors} left · doors open 00:00 UTC on their date</p>
 ${error && !error.field ? `<p class="err block">${esc(error.message)}</p>` : ''}
 ${error?.field === 'path' ? `<p class="err block">${esc(error.message)}</p>` : ''}
@@ -276,7 +288,7 @@ ${free.length ? `<div class="book-grid">
   <label>Your email <small>(we email a confirmation link; never shown)</small> ${errFor('email')}<input type="email" name="email" required autocomplete="email" value="${v('email')}"></label>
   <p class="small muted">By booking you agree to the <a href="/rules">rules</a>. We hold the door for an hour: confirm your email and verify the badge in that time${opts.coinpay ? ', or pay' : ''}.</p>
   <p class="actions"><button class="btn" name="path" value="badge">Book this door free</button>
-  ${opts.coinpay ? `<button class="btn ghost" name="path" value="paid">No badge: pay $${c.price}</button>` : `<span class="small muted">Paying $${c.price} instead of showing the badge is not open yet.</span>`}</p>
+  ${opts.coinpay ? `<button class="btn ghost" name="path" value="paid">No badge: pay ${due(c)}</button>` : `<span class="small muted">Paying ${due(c)} instead of showing the badge is not open yet.</span>`}</p>
 </form>
 <aside class="panel badge-panel">
   <h2>Free with our badge</h2>
@@ -300,6 +312,9 @@ type BookedView = {
   url: string
   domain: string | null
   priceUsd: number
+  listPriceUsd?: number
+  discountPct?: number
+  discountUsd?: number
   holdUntil: string
   emailConfirmed: boolean
   badgeVerified: boolean
@@ -339,7 +354,9 @@ ${b.badgeVerified ? '' : `<form method="post" action="/booked/${esc(b.id)}/verif
 <p class="small muted">We look for a link to holi.days.pit.world on that page (rel="nofollow" is fine). This page shows the latest state when you reload it.</p>`
   } else if (b.status === 'pending') {
     title = 'Almost there'
-    body = '<p>We are waiting for CoinPay to confirm the payment. Crypto can take a few minutes. This page updates when you reload it, and we email you when the door is yours.</p>'
+    const cents = (n: number) => esc(usd(Math.round(n * 100)))
+    const amount = b.discountUsd && b.listPriceUsd ? `<p>Amount due: <b>${cents(b.priceUsd)}</b> (${cents(b.listPriceUsd)} less the ${b.discountPct}% referral discount of ${cents(b.discountUsd)}).</p>` : `<p>Amount due: <b>${cents(b.priceUsd)}</b>.</p>`
+    body = `${amount}<p>We are waiting for CoinPay to confirm the payment. Crypto can take a few minutes. This page updates when you reload it, and we email you when the door is yours.</p>`
   } else {
     title = 'This booking is not active'
     body =
@@ -378,7 +395,7 @@ export function messagePage(title: string, body: string, path = '/'): string {
   return layout({ title: `${title} · holi.days`, description: title, path, body: `<section class="message"><h1>${esc(title)}</h1>${body}</section>` })
 }
 
-export function aboutPage(count: number): string {
+export function aboutPage(count: number, terms: { commissionPct: number; discountPct: number } | null = null): string {
   return layout({
     title: 'How holi.days works',
     description: 'Advent-style calendars for every holiday: how doors, booking and the morning email work.',
@@ -394,6 +411,7 @@ export function aboutPage(count: number): string {
 <p><b>Or pay without the badge</b>, on CoinPay in the coin of your choice or PayPal. The price is shown when you book; the door goes live as soon as the payment confirms. One product per door, first come, first served.</p>
 <h2>Referrals</h2>
 <p>Your badge link carries your domain, so every visitor it sends counts for you on the <a href="/leaderboard">referral leaderboard</a>, along with the doors they book.</p>
+${terms && (terms.commissionPct || terms.discountPct) ? `<p><b>Waitlist referral links.</b> Sites built on our waitlist give every signup a personal link. ${terms.discountPct ? `A paid door booked through one costs ${terms.discountPct}% less. ` : ''}${terms.commissionPct ? `The person whose link it was earns ${terms.commissionPct}% of what the buyer paid, once the payment confirms. ` : ''}Doors booked free with the badge carry no discount and no commission, and neither does a door you book through your own link. A commission is void if the door is refunded, released or hidden before we pay it out. The numbers as JSON: <a href="/api/v1/referral-terms">/api/v1/referral-terms</a>.</p>` : ''}
 <h2>Subscribers</h2>
 <p>Anyone can subscribe to a calendar. On each day of it they get one email with what is behind that day's door. Every calendar also has an .ics feed for calendar apps and an RSS feed.</p>
 <h2>For agents</h2>
@@ -443,10 +461,11 @@ GET  /api/v1/calendars/:slug            ?year=2026
 GET  /api/v1/calendars/:slug/:year/doors/:n
 GET  /api/v1/today                      ?date=2026-12-24
 GET  /api/v1/offers                     ?limit=3&keywords=a,b&ref=yoursite   next free doors, for widgets
-POST /api/v1/book                       {calendar, year, door, name, url, tagline, description?, logoUrl?, highlights?, email, path?: "badge"|"paid"}
+POST /api/v1/book                       {calendar, year, door, name, url, tagline, description?, logoUrl?, highlights?, email, path?: "badge"|"paid", ref?}
 GET  /api/v1/bookings/:id
 POST /api/v1/bookings/:id/verify-badge
 POST /api/v1/subscribe                  {email, calendar}
+GET  /api/v1/referral-terms             the referral programme: commission and discount percentages
 GET  /api/leaderboard                   referral leaderboard
 GET  /badge.svg  /badge/:slug.svg       ?theme=dark
 GET  /c/:slug.ics   /c/:slug/feed.xml   /feed.xml</pre>
@@ -454,7 +473,7 @@ GET  /c/:slug.ics   /c/:slug/feed.xml   /feed.xml</pre>
 <p>Drop in the <code>@profullstack/marketing-widgets</code> buy-a-day widget: it lists the next free doors and tags every sale with your site.</p>
 <pre>&lt;script type="module" src="https://cdn.jsdelivr.net/npm/@profullstack/marketing-widgets/src/widgets.js"&gt;&lt;/script&gt;
 &lt;pf-buy-a-day ref="yoursite.com" keywords="halloween,gifts"&gt;&lt;/pf-buy-a-day&gt;</pre>
-<p>JSON in, JSON out, CORS open for reads. <code>POST /api/v1/book</code> with <code>path: "badge"</code> (the default) is free: it answers with the badge HTML for your site. Put it up, call <code>verify-badge</code>, and click the link we email; both done within 60 minutes and the door is live. With <code>path: "paid"</code> it answers with a CoinPay <code>checkout_url</code> at the price in <code>priceUsd</code>; the door goes live when it is paid.</p>
+<p>JSON in, JSON out, CORS open for reads. <code>POST /api/v1/book</code> with <code>path: "badge"</code> (the default) is free: it answers with the badge HTML for your site. Put it up, call <code>verify-badge</code>, and click the link we email; both done within 60 minutes and the door is live. With <code>path: "paid"</code> it answers with a CoinPay <code>checkout_url</code> at the price in <code>priceUsd</code>; the door goes live when it is paid. A <code>ref</code> of the form <code>&lt;code&gt;.&lt;site&gt;</code> is a personal waitlist referral link: a paid door then costs less, and the answer carries <code>listPriceUsd</code>, <code>discountPct</code>, <code>discountUsd</code> and <code>priceUsd</code> (the amount due). Reads called with that <code>ref</code> add <code>referralPrice</code> next to <code>price</code>.</p>
 </div>`,
   })
 }

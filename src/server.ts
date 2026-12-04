@@ -5,7 +5,9 @@
  * Env: PORT (8840), PUBLIC_URL, DB_PATH, HOLIDAYS_ADMIN_KEY, RESEND_API_KEY,
  * MAIL_FROM, COINPAY_API_KEY, COINPAY_API_URL, COINPAY_WEBHOOK_SECRET,
  * CRAWLPROOF_SITE, CRAWLPROOF_TOKEN (price A/B events), DOOR_PRICE_ARM (pin
- * the winner). Secrets come from the vault profullstack/holi-days--prod.
+ * the winner), REFERRAL_COMMISSION_PCT (20), REFERRAL_DISCOUNT_PCT (10),
+ * REFERRAL_SITES (hosts a personal referral link may name; unset: any).
+ * Secrets come from the vault profullstack/holi-days--prod.
  */
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
@@ -23,6 +25,7 @@ import * as html from './html.ts'
 import { createMcpServer } from './mcp.ts'
 import { startPitFooterRefresh } from './pit-footer.ts'
 import { crawlproofAb, ensurePriceExperiment, PRICE_EXPERIMENT } from './pricing.ts'
+import { COMMISSION_STATUSES, type Commission, type CommissionStatus, termsFromEnv } from './referrals.ts'
 import { startRingFooterRefresh } from './ring-footer.ts'
 import { cleanRef, consoleMailer, esc, InputError, resendMailer, Service } from './service.ts'
 import { VERSION } from './version.ts'
@@ -41,8 +44,8 @@ const CSP = [
 ].join('; ')
 
 /** The service as the MCP tools and API see it: same shapes as HolidaysClient. */
-export function localBackend(svc: Service, unit: string | null = null): Backend {
-  const { price } = svc.priceFor(unit)
+export function localBackend(svc: Service, unit: string | null = null, ref: string | null = null): Backend {
+  const price = svc.pricingFor(unit, ref)
   const years = (slug: string) => {
     const c = calendar(slug)!
     const y = Number(svc.today().slice(0, 4))
@@ -96,6 +99,19 @@ function limiter(max: number, windowMs: number) {
     return list.length <= max
   }
 }
+
+/** A ledger row for the admin API: cents as stored, plus USD and ISO times to read. */
+const commissionJson = (r: Commission & { buyerEmail?: string | null }) => ({
+  ...r,
+  listUsd: r.listCents / 100,
+  discountUsd: r.discountCents / 100,
+  paidUsd: r.paidCents / 100,
+  commissionUsd: r.commissionCents / 100,
+  createdAt: new Date(r.createdAt).toISOString(),
+  confirmedAt: r.confirmedAt ? new Date(r.confirmedAt).toISOString() : null,
+  paidAt: r.paidAt ? new Date(r.paidAt).toISOString() : null,
+  voidedAt: r.voidedAt ? new Date(r.voidedAt).toISOString() : null,
+})
 
 const clientIp = (c: Context) => c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || c.req.header('x-real-ip') || 'local'
 
@@ -151,7 +167,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   })
   app.get('/calendars', (c) => page(c, html.calendarsPage(svc.calendars())))
   app.get('/today', (c) => page(c, html.homePage({ running: [], upcoming: [], today: svc.day(), date: svc.today(), stats: svc.store.stats() })))
-  app.get('/about', (c) => page(c, html.aboutPage(CALENDARS.length)))
+  app.get('/about', (c) => page(c, html.aboutPage(CALENDARS.length, svc.terms())))
   app.get('/rules', (c) => page(c, html.rulesPage()))
   app.get('/developers', (c) => page(c, html.developersPage()))
 
@@ -163,16 +179,21 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   app.get('/c/:slug/feed.xml', (c) => (calendar(c.req.param('slug')) ? c.body(rss(svc, c.req.param('slug')), 200, { 'content-type': 'application/rss+xml; charset=utf-8' }) : notFound(c)))
   app.get('/feed.xml', (c) => c.body(rss(svc, null), 200, { 'content-type': 'application/rss+xml; charset=utf-8' }))
 
-  /** The visitor's price without the badge (A/B arm), and their unit. */
+  /** The ref in force for this request: the first-touch cookie, else the ?ref= it arrived with. */
+  const refOf = (c: Context): string | null => {
+    const q = cleanRef(c.req.query('ref'))
+    return getCookie(c, 'hd_ref') || (q ? normalizeHost(q) : null)
+  }
+  /** The visitor's price without the badge (A/B arm, less the referral discount on a personal referral link), and their unit. */
   const visitorPrice = (c: Context, create = false) => {
     const unit = visitorId(c, create)
-    return { unit, ...svc.priceFor(unit) }
+    return { unit, ...svc.pricingFor(unit, refOf(c)) }
   }
   const coinpayOn = !!svc.config.coinpay
 
   const calendarView = async (c: Context, slug: string, year?: number, flash = '') => {
     try {
-      const v = await localBackend(svc, visitorId(c, false)).calendar(slug, year)
+      const v = await localBackend(svc, visitorId(c, false), refOf(c)).calendar(slug, year)
       return page(c, html.calendarPage(v.calendar, v.doors, v.years, flash))
     } catch (e) {
       return fail(c, e)
@@ -182,7 +203,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   app.get('/c/:slug/:year{\\d{4}}', (c) => calendarView(c, c.req.param('slug'), Number(c.req.param('year'))))
   app.get('/c/:slug/:year{\\d{4}}/:n{\\d+}', (c) => {
     try {
-      const { calendar: cal, door } = svc.door(c.req.param('slug'), Number(c.req.param('year')), Number(c.req.param('n')), visitorPrice(c).price)
+      const { calendar: cal, door } = svc.door(c.req.param('slug'), Number(c.req.param('year')), Number(c.req.param('n')), visitorPrice(c))
       return page(c, html.doorPage(cal, door))
     } catch (e) {
       return fail(c, e)
@@ -190,7 +211,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   })
 
   // ------------------------------------------------------------ booking (web)
-  app.get('/book', (c) => page(c, html.bookPickPage(svc.calendars(visitorPrice(c).price))))
+  app.get('/book', (c) => page(c, html.bookPickPage(svc.calendars(visitorPrice(c)))))
   const bookForm = async (c: Context, slug: string, year?: number, n?: number) => {
     try {
       const e = svc.edition(slug, year)
@@ -202,7 +223,8 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
       }
       // The site that sent them is usually the one they want a door for: read what it says about
       // itself and fill the form. Anything the link already gave wins; a slow site just leaves it empty.
-      const site = pre.url || (pre.ref ? `https://${normalizeHost(pre.ref)}/` : '')
+      // A personal referral ref is <code>.<site>: the site is the part after the code.
+      const site = pre.url || (pre.ref ? `https://${svc.personalRef(pre.ref)?.site ?? normalizeHost(pre.ref)}/` : '')
       if (site && !isBot(c.req.header('user-agent'))) {
         const info = await fetchSiteInfo(site, { net: svc.config.net, timeoutMs: 3000 })
         if (info) {
@@ -214,7 +236,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
       // The A/B exposure: this page is where the price is shown and chosen.
       const v = visitorPrice(c, true)
       if (!isBot(c.req.header('user-agent'))) svc.exposed(v.unit!)
-      return page(c, html.bookFormPage(svc.summary(e.calendar, e, v.price), svc.doors(e, v.price), n ?? null, null, pre, { coinpay: coinpayOn }))
+      return page(c, html.bookFormPage(svc.summary(e.calendar, e, v), svc.doors(e, v), n ?? null, null, pre, { coinpay: coinpayOn }))
     } catch (err) {
       return fail(c, err)
     }
@@ -227,15 +249,18 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     const path = f.path === 'paid' ? 'paid' : 'badge'
     if (!formLimit(clientIp(c)) || (path === 'badge' && !freeLimit(clientIp(c)))) return page(c, html.messagePage('Slow down', '<p>Too many tries from here. Wait a few minutes.</p>'), 429)
     const v = visitorPrice(c, true)
+    // The same ref the booking is made with prices the form when it has to be shown again.
+    const ref = getCookie(c, 'hd_ref') || f.ref
+    const pv = svc.pricingFor(v.unit, ref)
     try {
-      const r = await svc.book({ calendar: f.calendar ?? '', year: Number(f.year), door: Number(f.door), name: f.name ?? '', url: f.url ?? '', tagline: f.tagline ?? '', description: f.description, logoUrl: f.logoUrl, highlights: f.highlights, email: f.email ?? '', ref: getCookie(c, 'hd_ref') || f.ref, path, unit: v.unit! })
+      const r = await svc.book({ calendar: f.calendar ?? '', year: Number(f.year), door: Number(f.door), name: f.name ?? '', url: f.url ?? '', tagline: f.tagline ?? '', description: f.description, logoUrl: f.logoUrl, highlights: f.highlights, email: f.email ?? '', ref, path, unit: v.unit! })
       return c.redirect(r.checkoutUrl ?? `/booked/${r.bookingId}`, 303)
     } catch (e) {
       if (!(e instanceof InputError) && !(e instanceof Error)) throw e
       try {
         const ed = svc.edition(f.calendar ?? '', Number(f.year) || undefined)
         const err = { message: e.message, field: e instanceof InputError ? e.field : undefined }
-        return page(c, html.bookFormPage(svc.summary(ed.calendar, ed, v.price), svc.doors(ed, v.price), Number(f.door) || null, err, f, { coinpay: coinpayOn }), e instanceof InputError ? 400 : 502)
+        return page(c, html.bookFormPage(svc.summary(ed.calendar, ed, pv), svc.doors(ed, pv), Number(f.door) || null, err, f, { coinpay: coinpayOn }), e instanceof InputError ? 400 : 502)
       } catch (e2) {
         return fail(c, e2)
       }
@@ -320,7 +345,13 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     }
   }
   // Reads price doors for the caller's visitor cookie when there is one, else at the control price.
-  const apiFor = (c: Context) => localBackend(svc, visitorId(c, false))
+  // A personal referral ref (the hd_ref cookie or ?ref=<code>.<site>) adds `referralPrice`.
+  const apiFor = (c: Context) => localBackend(svc, visitorId(c, false), refOf(c))
+  // The referral programme's real numbers, for any site that states them (CORS open, no key).
+  app.get('/api/v1/referral-terms', (c) => {
+    c.header('cache-control', 'public, max-age=300')
+    return c.json(svc.referralTerms())
+  })
   // What a website says about itself (title, description, icon), for the booking form's autofill.
   app.get('/api/v1/site-info', async (c) => {
     if (!siteLimit(clientIp(c))) return c.json({ error: 'Too many lookups from here. Wait a few minutes.' }, 429)
@@ -366,14 +397,61 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   app.get('/api/v1/admin/bookings', (c) => (admin(c) ? c.json({ bookings: svc.store.list({ status: (c.req.query('status') as any) || undefined }) }) : c.json({ error: 'admin key required' }, 401)))
   app.post('/api/v1/admin/bookings/:id/:action{hide|show}', (c) => {
     if (!admin(c)) return c.json({ error: 'admin key required' }, 401)
-    const ok = svc.store.setStatus(c.req.param('id'), c.req.param('action') === 'hide' ? 'hidden' : 'live')
+    // Hiding a door also voids its referral commission (unless paid out already); showing it again does not restore it.
+    const ok = svc.store.setStatus(c.req.param('id'), c.req.param('action') === 'hide' ? 'hidden' : 'live', svc.now())
     return ok ? c.json({ ok: true }) : c.json({ error: 'no such booking' }, 404)
+  })
+  // The referral ledger (src/referrals.ts): what is owed to whom, and marking it paid.
+  const noAdmin = (c: Context) => c.json({ error: 'admin key required' }, 401)
+  app.get('/api/v1/admin/commissions', (c) => {
+    if (!admin(c)) return noAdmin(c)
+    const status = c.req.query('status')
+    if (status && !COMMISSION_STATUSES.includes(status as CommissionStatus)) return c.json({ error: `status is one of ${COMMISSION_STATUSES.join(', ')}` }, 400)
+    const rows = svc.store.commissions({ status: (status as CommissionStatus) || undefined, code: c.req.query('code')?.toLowerCase() || undefined, site: c.req.query('site')?.toLowerCase() || undefined, limit: Number(c.req.query('limit')) || undefined })
+    const totals: Record<string, { rows: number; commissionCents: number }> = {}
+    for (const r of rows) {
+      const t = (totals[r.status] ??= { rows: 0, commissionCents: 0 })
+      t.rows++
+      t.commissionCents += r.commissionCents
+    }
+    return c.json({ commissions: rows.map(commissionJson), totals })
+  })
+  app.get('/api/v1/admin/commissions/owed', (c) => {
+    if (!admin(c)) return noAdmin(c)
+    const owed = svc.store.owedByCode()
+    return c.json({ owed: owed.map((o) => ({ ...o, owedUsd: o.owedCents / 100 })), totalOwedCents: owed.reduce((n, o) => n + o.owedCents, 0) })
+  })
+  const payoutRefOf = async (c: Context) => {
+    const body = (await c.req.json().catch(() => ({}))) as { payoutRef?: unknown; code?: unknown; site?: unknown }
+    return { payoutRef: String(body.payoutRef ?? '').trim().slice(0, 200), code: String(body.code ?? '').trim().toLowerCase(), site: String(body.site ?? '').trim().toLowerCase() }
+  }
+  // One payment for everything owed to a code on a site: {code, site, payoutRef}.
+  app.post('/api/v1/admin/commissions/paid', async (c) => {
+    if (!admin(c)) return noAdmin(c)
+    const { payoutRef, code, site } = await payoutRefOf(c)
+    if (!payoutRef) return c.json({ error: 'payoutRef is required' }, 400)
+    if (!code || !site) return c.json({ error: 'code and site are required' }, 400)
+    const rows = svc.store.markCodePaid(code, site, payoutRef, svc.now())
+    return c.json({ ok: true, paid: rows.length, paidCents: rows.reduce((n, r) => n + r.commissionCents, 0), commissions: rows.map(commissionJson) })
+  })
+  app.post('/api/v1/admin/commissions/:id{\\d+}/:action{paid|void}', async (c) => {
+    if (!admin(c)) return noAdmin(c)
+    const row = svc.store.commission(Number(c.req.param('id')))
+    if (!row) return c.json({ error: 'no such commission' }, 404)
+    if (c.req.param('action') === 'void') {
+      if (!svc.store.voidCommission(row.bookingId, 'admin', svc.now())) return c.json({ error: `this commission is ${row.status}; only pending or owed can be voided` }, 409)
+      return c.json({ ok: true, commission: commissionJson(svc.store.commission(row.id)!) })
+    }
+    const { payoutRef } = await payoutRefOf(c)
+    if (!payoutRef) return c.json({ error: 'payoutRef is required' }, 400)
+    if (!svc.store.markCommissionPaid(row.id, payoutRef, svc.now())) return c.json({ error: `this commission is ${row.status}; only owed can be paid` }, 409)
+    return c.json({ ok: true, commission: commissionJson(svc.store.commission(row.id)!) })
   })
   app.post('/api/v1/admin/send-daily', async (c) => (admin(c) ? c.json({ sent: await svc.dailySend(c.req.query('date') || undefined) }) : c.json({ error: 'admin key required' }, 401)))
 
   app.post('/hooks/coinpay', async (c) => {
     const r = svc.webhook(await c.req.text(), c.req.header('x-coinpay-signature'))
-    return r.ok ? c.json({ ok: true, settled: !!r.settled }) : c.json({ error: 'rejected' }, (r.status ?? 400) as any)
+    return r.ok ? c.json({ ok: true, settled: !!r.settled, ...(r.voided ? { voided: true } : {}) }) : c.json({ error: 'rejected' }, (r.status ?? 400) as any)
   })
 
   // ------------------------------------------------------------ MCP (stateless streamable HTTP)
@@ -390,11 +468,12 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     const urls = ['/', '/calendars', '/book', '/about', '/rules', '/developers', '/leaderboard', ...svc.calendars().flatMap((x) => [`/c/${x.slug}`, `/c/${x.slug}/${x.year}`])]
     return c.body(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.map((u) => `<url><loc>${esc(svc.link(u))}</loc></url>`).join('')}</urlset>`, 200, { 'content-type': 'application/xml' })
   })
-  app.get('/llms.txt', (c) =>
-    c.text(
-      `# holi.days\n\n> Advent-style calendars for every holiday and season: ${CALENDARS.length} calendars, one product behind each door, each door opening at 00:00 UTC on its day.\n\n## Read\n- [Every calendar](${svc.link('/api/v1/calendars')}): JSON\n- [Doors opening today](${svc.link('/api/v1/today')}): JSON\n- One calendar: ${svc.link('/api/v1/calendars/{slug}')}\n\n## Act\n- MCP: ${svc.link('/mcp')} (streamable HTTP, no key). Tools: list_calendars, get_calendar, get_door, doors_on, book_door, verify_badge, booking_status, referral_leaderboard, subscribe.\n- Book a door free with the holi.days badge: POST ${svc.link('/api/v1/book')} (path "badge", the default) returns the badge HTML to put on your site; then POST ${svc.link('/api/v1/bookings/{id}/verify-badge')} and click the link we email. Both done within 60 minutes: the door is live. One free door per email and per website.\n- Without the badge: path "paid" returns a CoinPay checkout_url. The price is A/B tested per booker ($9, $19 or $49); the response says which.\n- Referral leaderboard: ${svc.link('/api/leaderboard')}\n- CLI: npx @profullstack/holidays\n\n## Calendars\n${svc.calendars().map((x) => `- [${x.name}](${x.page}): ${x.blurb} ${x.start} to ${x.end}. Free with the badge.`).join('\n')}\n`,
-    ),
-  )
+  app.get('/llms.txt', (c) => {
+    const t = svc.terms()
+    return c.text(
+      `# holi.days\n\n> Advent-style calendars for every holiday and season: ${CALENDARS.length} calendars, one product behind each door, each door opening at 00:00 UTC on its day.\n\n## Read\n- [Every calendar](${svc.link('/api/v1/calendars')}): JSON\n- [Doors opening today](${svc.link('/api/v1/today')}): JSON\n- One calendar: ${svc.link('/api/v1/calendars/{slug}')}\n\n## Act\n- MCP: ${svc.link('/mcp')} (streamable HTTP, no key). Tools: list_calendars, get_calendar, get_door, doors_on, book_door, verify_badge, booking_status, referral_leaderboard, subscribe.\n- Book a door free with the holi.days badge: POST ${svc.link('/api/v1/book')} (path "badge", the default) returns the badge HTML to put on your site; then POST ${svc.link('/api/v1/bookings/{id}/verify-badge')} and click the link we email. Both done within 60 minutes: the door is live. One free door per email and per website.\n- Without the badge: path "paid" returns a CoinPay checkout_url. The price is A/B tested per booker ($9, $19 or $49); the response says which.\n- Referral programme: a paid door booked with a personal waitlist referral ref (ref "<code>.<site>") costs ${t.discountPct}% less, and the referrer earns ${t.commissionPct}% of what was paid. Terms as JSON: ${svc.link('/api/v1/referral-terms')}\n- Referral leaderboard: ${svc.link('/api/leaderboard')}\n- CLI: npx @profullstack/holidays\n\n## Calendars\n${svc.calendars().map((x) => `- [${x.name}](${x.page}): ${x.blurb} ${x.start} to ${x.end}. Free with the badge.`).join('\n')}\n`,
+    )
+  })
 
   app.notFound((c) => notFound(c))
   return app
@@ -445,7 +524,10 @@ if (import.meta.main) {
     coinpay: env.COINPAY_API_KEY ? { apiKey: env.COINPAY_API_KEY, baseUrl: env.COINPAY_API_URL, webhookSecret: env.COINPAY_WEBHOOK_SECRET } : null,
     mailer: env.RESEND_API_KEY ? resendMailer(env.RESEND_API_KEY, env.MAIL_FROM ?? 'holi.days <holidays@pit.world>') : consoleMailer,
     ab: env.CRAWLPROOF_TOKEN ? crawlproofAb(env.CRAWLPROOF_TOKEN, { baseUrl: env.CRAWLPROOF_URL }) : undefined,
+    referral: termsFromEnv(env),
   })
+  const terms = svc.terms()
+  console.log(`[holidays] referral programme: ${terms.commissionPct}% commission, ${terms.discountPct}% discount, sites ${terms.sites ? terms.sites.join(',') : 'any'}`)
   if (env.CRAWLPROOF_TOKEN)
     ensurePriceExperiment(env.CRAWLPROOF_TOKEN, { baseUrl: env.CRAWLPROOF_URL }).then(
       (r) => console.log(`[holidays] abtest ${PRICE_EXPERIMENT}: ${r.ok ? (r.created ? 'created' : 'exists') : r.error}`),
