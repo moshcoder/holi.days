@@ -6,7 +6,9 @@
  * MAIL_FROM, COINPAY_API_KEY, COINPAY_API_URL, COINPAY_WEBHOOK_SECRET,
  * CRAWLPROOF_SITE, CRAWLPROOF_TOKEN (price A/B events), DOOR_PRICE_ARM (pin
  * the winner), REFERRAL_COMMISSION_PCT (20), REFERRAL_DISCOUNT_PCT (10),
- * REFERRAL_SITES (hosts a personal referral link may name; unset: any).
+ * REFERRAL_SITES (hosts a personal referral link may name; unset: any),
+ * REFERRAL_LOOKUP_URL + REFERRAL_LOOKUP_KEY (the waitlist lookup that checks a code exists and
+ * is not the buyer's own; unset: not checked).
  * Secrets come from the vault profullstack/holi-days--prod.
  */
 import { randomBytes } from 'node:crypto'
@@ -25,7 +27,7 @@ import * as html from './html.ts'
 import { createMcpServer } from './mcp.ts'
 import { startPitFooterRefresh } from './pit-footer.ts'
 import { crawlproofAb, ensurePriceExperiment, PRICE_EXPERIMENT } from './pricing.ts'
-import { COMMISSION_STATUSES, type Commission, type CommissionStatus, termsFromEnv } from './referrals.ts'
+import { COMMISSION_STATUSES, type Commission, type CommissionStatus, termsFromEnv, verifierFromEnv } from './referrals.ts'
 import { startRingFooterRefresh } from './ring-footer.ts'
 import { cleanRef, consoleMailer, esc, InputError, resendMailer, Service } from './service.ts'
 import { VERSION } from './version.ts'
@@ -45,6 +47,7 @@ const CSP = [
 
 /** The service as the MCP tools and API see it: same shapes as HolidaysClient. */
 export function localBackend(svc: Service, unit: string | null = null, ref: string | null = null): Backend {
+  // One answer per request: every read below awaits the same price (and the same referral check).
   const price = svc.pricingFor(unit, ref)
   const years = (slug: string) => {
     const c = calendar(slug)!
@@ -55,12 +58,13 @@ export function localBackend(svc: Service, unit: string | null = null, ref: stri
     })
   }
   return {
-    calendars: async () => svc.calendars(price),
+    calendars: async () => svc.calendars(await price),
     calendar: async (slug, year) => {
       const e = svc.edition(slug, year)
-      return { calendar: svc.summary(e.calendar, e, price), doors: svc.doors(e, price), years: years(slug) }
+      const p = await price
+      return { calendar: svc.summary(e.calendar, e, p), doors: svc.doors(e, p), years: years(slug) }
     },
-    door: async (slug, year, n) => svc.door(slug, year, n, price),
+    door: async (slug, year, n) => svc.door(slug, year, n, await price),
     day: async (date) => ({ date: date ?? svc.today(), doors: svc.day(date) }),
     book: (input) => svc.book({ ...input, unit: unit ?? undefined }),
     booking: async (id) => {
@@ -185,9 +189,9 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     return getCookie(c, 'hd_ref') || (q ? normalizeHost(q) : null)
   }
   /** The visitor's price without the badge (A/B arm, less the referral discount on a personal referral link), and their unit. */
-  const visitorPrice = (c: Context, create = false) => {
+  const visitorPrice = async (c: Context, create = false) => {
     const unit = visitorId(c, create)
-    return { unit, ...svc.pricingFor(unit, refOf(c)) }
+    return { unit, ...(await svc.pricingFor(unit, refOf(c))) }
   }
   const coinpayOn = !!svc.config.coinpay
 
@@ -201,9 +205,9 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   }
   app.get('/c/:slug', (c) => calendarView(c, c.req.param('slug')))
   app.get('/c/:slug/:year{\\d{4}}', (c) => calendarView(c, c.req.param('slug'), Number(c.req.param('year'))))
-  app.get('/c/:slug/:year{\\d{4}}/:n{\\d+}', (c) => {
+  app.get('/c/:slug/:year{\\d{4}}/:n{\\d+}', async (c) => {
     try {
-      const { calendar: cal, door } = svc.door(c.req.param('slug'), Number(c.req.param('year')), Number(c.req.param('n')), visitorPrice(c))
+      const { calendar: cal, door } = svc.door(c.req.param('slug'), Number(c.req.param('year')), Number(c.req.param('n')), await visitorPrice(c))
       return page(c, html.doorPage(cal, door))
     } catch (e) {
       return fail(c, e)
@@ -211,7 +215,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
   })
 
   // ------------------------------------------------------------ booking (web)
-  app.get('/book', (c) => page(c, html.bookPickPage(svc.calendars(visitorPrice(c)))))
+  app.get('/book', async (c) => page(c, html.bookPickPage(svc.calendars(await visitorPrice(c)))))
   const bookForm = async (c: Context, slug: string, year?: number, n?: number) => {
     try {
       const e = svc.edition(slug, year)
@@ -234,7 +238,7 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
         } else pre.url ||= site
       }
       // The A/B exposure: this page is where the price is shown and chosen.
-      const v = visitorPrice(c, true)
+      const v = await visitorPrice(c, true)
       if (!isBot(c.req.header('user-agent'))) svc.exposed(v.unit!)
       return page(c, html.bookFormPage(svc.summary(e.calendar, e, v), svc.doors(e, v), n ?? null, null, pre, { coinpay: coinpayOn }))
     } catch (err) {
@@ -248,12 +252,16 @@ export function createApp(svc: Service, opts: { adminKey?: string } = {}) {
     const f = Object.fromEntries(Object.entries(await c.req.parseBody()).map(([k, v]) => [k, String(v)]))
     const path = f.path === 'paid' ? 'paid' : 'badge'
     if (!formLimit(clientIp(c)) || (path === 'badge' && !freeLimit(clientIp(c)))) return page(c, html.messagePage('Slow down', '<p>Too many tries from here. Wait a few minutes.</p>'), 429)
-    const v = visitorPrice(c, true)
+    const v = await visitorPrice(c, true)
     // The same ref the booking is made with prices the form when it has to be shown again.
     const ref = getCookie(c, 'hd_ref') || f.ref
-    const pv = svc.pricingFor(v.unit, ref)
+    const pv = await svc.pricingFor(v.unit, ref)
     try {
       const r = await svc.book({ calendar: f.calendar ?? '', year: Number(f.year), door: Number(f.door), name: f.name ?? '', url: f.url ?? '', tagline: f.tagline ?? '', description: f.description, logoUrl: f.logoUrl, highlights: f.highlights, email: f.email ?? '', ref, path, unit: v.unit! })
+      // The form may have shown the referral price. When the booking was made at the list price
+      // instead, say why before the checkout shows a number the buyer did not expect.
+      if (r.referralNote && r.checkoutUrl)
+        return page(c, html.messagePage('Your door is held: one thing before you pay', `<p>${esc(r.referralNote)}</p><p>Amount due: <b>$${r.priceUsd}</b>. We are holding ${esc(r.door)} for ${r.holdMinutes} minutes.</p><p><a class="btn" href="${esc(r.checkoutUrl)}">Continue to payment</a></p><p class="small muted">Not what you wanted? Do not pay, and the hold lapses by itself.</p>`))
       return c.redirect(r.checkoutUrl ?? `/booked/${r.bookingId}`, 303)
     } catch (e) {
       if (!(e instanceof InputError) && !(e instanceof Error)) throw e
@@ -524,10 +532,13 @@ if (import.meta.main) {
     coinpay: env.COINPAY_API_KEY ? { apiKey: env.COINPAY_API_KEY, baseUrl: env.COINPAY_API_URL, webhookSecret: env.COINPAY_WEBHOOK_SECRET } : null,
     mailer: env.RESEND_API_KEY ? resendMailer(env.RESEND_API_KEY, env.MAIL_FROM ?? 'holi.days <holidays@pit.world>') : consoleMailer,
     ab: env.CRAWLPROOF_TOKEN ? crawlproofAb(env.CRAWLPROOF_TOKEN, { baseUrl: env.CRAWLPROOF_URL }) : undefined,
-    referral: termsFromEnv(env),
+    referral: { ...termsFromEnv(env), verify: verifierFromEnv(env) },
   })
   const terms = svc.terms()
   console.log(`[holidays] referral programme: ${terms.commissionPct}% commission, ${terms.discountPct}% discount, sites ${terms.sites ? terms.sites.join(',') : 'any'}`)
+  if (!env.REFERRAL_LOOKUP_URL?.trim()) console.log('[holidays] REFERRAL_LOOKUP_URL unset: referral codes are not checked (any well-formed code gets the discount; self-referral is not refused)')
+  else if (!env.REFERRAL_LOOKUP_KEY?.trim()) console.error('[holidays] REFERRAL_LOOKUP_URL is set but REFERRAL_LOOKUP_KEY is not: every lookup fails, so no referral gets a discount or a commission')
+  else console.log('[holidays] referral codes are checked against the waitlist lookup (fail closed)')
   if (env.CRAWLPROOF_TOKEN)
     ensurePriceExperiment(env.CRAWLPROOF_TOKEN, { baseUrl: env.CRAWLPROOF_URL }).then(
       (r) => console.log(`[holidays] abtest ${PRICE_EXPERIMENT}: ${r.ok ? (r.created ? 'created' : 'exists') : r.error}`),

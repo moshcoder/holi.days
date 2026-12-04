@@ -21,8 +21,11 @@
  * rounded up to a cent, and the referrer never earns a fraction we did not take.
  *
  * What holi.days cannot check on its own: that a code exists, or who owns it.
- * Codes live in the waitlist API (moshcoding). `Referrer` below is the seam for
- * that lookup; see README "Referral programme" for what is open without it.
+ * Codes live in the waitlist API (moshcoding). With REFERRAL_LOOKUP_URL set,
+ * `httpLookup` asks it and `referralVerifier` decides: a ref carries money only
+ * when the code exists and the buyer is not its owner, and a lookup that fails
+ * means no money (fail closed). Unset, nothing is checked. See README
+ * "Referral programme".
  */
 
 export const DEFAULT_COMMISSION_PCT = 20
@@ -142,12 +145,147 @@ export function normalizeEmail(email: unknown): string {
   return `${local}@${domain}`
 }
 
+/** What the waitlist API says about a code on a site, and about the buyer when an email was sent. */
+export type ReferralCheck = { exists: boolean; self: boolean }
+
 /**
- * Who owns a referral code on a waitlist site. Resolves to the owner's email,
- * or null when the site has no such code. A throw means "could not find out":
- * the booking goes ahead as referred. No implementation ships with holi.days.
+ * Ask whoever issues the codes. `exists`: the code belongs to a confirmed signup
+ * on that site's list. `self`: `email` is that signup's own address. A throw
+ * means "could not find out".
  */
-export type Referrer = (code: string, site: string) => Promise<{ email: string } | null>
+export type ReferralLookup = (code: string, site: string, email?: string) => Promise<ReferralCheck>
+
+export const LOOKUP_TIMEOUT_MS = 3000
+
+/**
+ * The moshcoding lookup: POST {code, site, email?} with a bearer key, answered
+ * by exactly {exists, self}. Anything else (a status other than 200, a body of
+ * another shape, no answer inside `timeoutMs`) throws.
+ */
+export function httpLookup(opts: { url: string; key: string; fetch?: typeof fetch; timeoutMs?: number }): ReferralLookup {
+  const timeoutMs = opts.timeoutMs ?? LOOKUP_TIMEOUT_MS
+  return async (code, site, email) => {
+    if (!opts.key) throw new Error('REFERRAL_LOOKUP_KEY is not set')
+    const abort = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // The race, not only the abort signal: a fetch that ignores the signal must not hold a booking.
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        abort.abort()
+        reject(new Error(`no answer in ${timeoutMs} ms`))
+      }, timeoutMs)
+    })
+    const ask = (async () => {
+      const r = await (opts.fetch ?? fetch)(opts.url, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${opts.key}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ code, site, ...(email ? { email } : {}) }),
+        signal: abort.signal,
+        redirect: 'error',
+      })
+      if (r.status !== 200) throw new Error(`status ${r.status}`)
+      const b = (await r.json()) as { exists?: unknown; self?: unknown } | null
+      if (!b || typeof b !== 'object' || typeof b.exists !== 'boolean' || typeof b.self !== 'boolean' || (b.self && !b.exists)) throw new Error('unexpected answer')
+      return { exists: b.exists, self: b.self }
+    })()
+    ask.catch(() => {}) // when the timer wins, the late rejection is nobody's
+    try {
+      return await Promise.race([ask, late])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
+/** How long an existence answer is reused, and how long a failed lookup is not retried for price pages. */
+export const EXISTS_TTL_MS = 5 * 60_000
+export const FAIL_TTL_MS = 30_000
+
+/** Why a personal ref carries no money: the buyer owns the code, the code is not known, or the lookup could not answer. */
+export type ReferralRefusal = 'self' | 'unknown' | 'unavailable'
+
+export type ReferralVerifier = {
+  /** For a price shown before the email is known: true, false, or null when the lookup could not answer. Cached. */
+  exists(ref: PersonalRef): Promise<boolean | null>
+  /** At booking, with the buyer's email: always asked fresh. Null when the lookup could not answer. */
+  check(ref: PersonalRef, email: string): Promise<ReferralCheck | null>
+}
+
+/**
+ * Fail-closed checks over a lookup, with a small in-memory cache of existence
+ * (yes and no alike) so price pages do not call out on every view. A failed
+ * lookup is remembered for FAIL_TTL_MS, for price pages only. The `self` answer
+ * is never cached: it belongs to one email.
+ */
+export function referralVerifier(lookup: ReferralLookup, opts: { ttlMs?: number; failTtlMs?: number; max?: number; now?: () => number; log?: (msg: string) => void } = {}): ReferralVerifier {
+  const ttlMs = opts.ttlMs ?? EXISTS_TTL_MS
+  const failTtlMs = opts.failTtlMs ?? FAIL_TTL_MS
+  const max = opts.max ?? 5000
+  const now = opts.now ?? Date.now
+  const log = opts.log ?? ((m: string) => console.error(m))
+  const cache = new Map<string, { exists: boolean | null; until: number }>()
+  const pending = new Map<string, Promise<boolean | null>>()
+  const keyOf = (ref: PersonalRef) => `${ref.code}.${ref.site}`
+  const remember = (key: string, exists: boolean | null) => {
+    if (cache.size >= max) {
+      for (const [k, v] of cache) if (v.until <= now()) cache.delete(k)
+      if (cache.size >= max) cache.clear()
+    }
+    cache.set(key, { exists, until: now() + (exists === null ? failTtlMs : ttlMs) })
+  }
+  // The code and site are public (they are in the link). The buyer's email is never logged.
+  const failed = (key: string, err: unknown) => log(`[holidays] referral lookup ${key} failed: ${err instanceof Error ? err.message : 'error'}. No discount or commission on it.`)
+  return {
+    async exists(ref) {
+      const key = keyOf(ref)
+      const hit = cache.get(key)
+      if (hit && hit.until > now()) return hit.exists
+      const running = pending.get(key)
+      if (running) return running
+      const p = lookup(ref.code, ref.site)
+        .then(
+          (r) => r.exists,
+          (err) => {
+            failed(key, err)
+            return null
+          },
+        )
+        .then((exists) => {
+          remember(key, exists)
+          pending.delete(key)
+          return exists
+        })
+      pending.set(key, p)
+      return p
+    },
+    async check(ref, email) {
+      const key = keyOf(ref)
+      try {
+        const r = await lookup(ref.code, ref.site, email)
+        remember(key, r.exists)
+        return { exists: r.exists, self: r.exists && r.self }
+      } catch (err) {
+        failed(key, err)
+        return null
+      }
+    },
+  }
+}
+
+/** The verifier the environment asks for: none without REFERRAL_LOOKUP_URL (nothing is checked, as before 0.6.0). */
+export function verifierFromEnv(env: Record<string, string | undefined> = process.env, fetchImpl?: typeof fetch): ReferralVerifier | undefined {
+  const url = (env.REFERRAL_LOOKUP_URL ?? '').trim()
+  if (!url) return undefined
+  return referralVerifier(httpLookup({ url, key: (env.REFERRAL_LOOKUP_KEY ?? '').trim(), fetch: fetchImpl }))
+}
+
+/** What to tell a buyer whose personal ref carries no money, in one plain sentence. */
+export function refusalText(why: ReferralRefusal, listCents: number): string {
+  const full = usd(listCents)
+  if (why === 'self') return `That referral link is your own, so it carries no discount and no commission: this door is the full ${full}.`
+  if (why === 'unknown') return `The referral code in your link is not one the waitlist knows (a signup has to be confirmed first), so no referral discount applies: this door is the full ${full}.`
+  return `We could not check your referral link just now, so no referral discount applies to this booking: this door is the full ${full}. To try the link again, let this hold expire and book again later.`
+}
 
 export type CommissionStatus = 'pending' | 'owed' | 'paid' | 'void'
 export const COMMISSION_STATUSES: CommissionStatus[] = ['pending', 'owed', 'paid', 'void']

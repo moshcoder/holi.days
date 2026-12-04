@@ -20,7 +20,7 @@ import { CALENDARS, type Calendar, calendar, currentEdition, doorState, doorsOn,
 import type { Booking, BookingPath, LeaderRow, Store } from './db.ts'
 import { housePick, type HousePick } from './house.ts'
 import { type AbEvents, armFor, armPrice, CONTROL_ARM, emailUnit, noAb } from './pricing.ts'
-import { clampPct, DEFAULT_COMMISSION_PCT, DEFAULT_DISCOUNT_PCT, normalizeEmail, parseReferral, type PersonalRef, publicTerms, quote, type Referrer, referralPrice, type ReferralPrice, type ReferralTerms, usd } from './referrals.ts'
+import { clampPct, DEFAULT_COMMISSION_PCT, DEFAULT_DISCOUNT_PCT, parseReferral, type PersonalRef, publicTerms, quote, referralPrice, type ReferralPrice, type ReferralRefusal, type ReferralTerms, type ReferralVerifier, refusalText, usd } from './referrals.ts'
 
 export const HOLD_MS = 60 * 60_000
 /** A free door whose badge goes missing is released this long after the first miss. */
@@ -61,8 +61,11 @@ export type Config = {
   net?: Net
   /** The paid referral programme (src/referrals.ts). Unset: 20% commission, 10% discount, any site. */
   referral?: Partial<ReferralTerms> & {
-    /** Who owns a code, when that can be looked up: drops unknown codes and refuses self-referral. */
-    referrer?: Referrer
+    /**
+     * The waitlist lookup (REFERRAL_LOOKUP_URL): a personal ref carries money only for a code
+     * that exists, and never for its owner. Fails closed. Unset: nothing is checked.
+     */
+    verify?: ReferralVerifier
   }
 }
 
@@ -82,6 +85,13 @@ export type BookResult = {
   /** paid with a personal referral link: the percentage and the USD taken off. */
   discountPct?: number
   discountUsd?: number
+  /**
+   * paid, with a personal referral link that carries no money: the buyer's own code (`self`), a
+   * code the waitlist does not know (`unknown`), or a lookup that could not answer (`unavailable`).
+   * The price is the list price; `referralNote` says so in a sentence.
+   */
+  referralRefused?: ReferralRefusal
+  referralNote?: string
   holdMinutes: number
   door: string
   /** Where the booker follows the booking (badge snippet, Verify badge, status). */
@@ -195,10 +205,33 @@ export class Service {
     return p && p.site !== new URL(this.config.origin).hostname ? p : null
   }
 
-  /** What a unit sees: its A/B list price, and the referral price when `ref` is a personal referral link. */
-  pricingFor(unit?: string | null, ref?: string | null): Pricing & { arm: string } {
+  /**
+   * Whether a ref carries money (the discount and a ledger row), and why not when it is a personal
+   * ref that does not. Without a lookup configured every personal ref does. With one: the code must
+   * exist, and once the buyer's `email` is known the buyer must not be its owner. A lookup that
+   * cannot answer means no money. Never throws.
+   */
+  async referralFor(ref: string | null | undefined, email?: string | null): Promise<{ personal: PersonalRef | null; refused?: ReferralRefusal }> {
+    const personal = this.personalRef(ref)
+    const verify = this.config.referral?.verify
+    if (!personal || !verify) return { personal }
+    if (!email) {
+      const exists = await verify.exists(personal).catch(() => null)
+      return exists ? { personal } : { personal: null, refused: exists === null ? 'unavailable' : 'unknown' }
+    }
+    const check = await verify.check(personal, email).catch(() => null)
+    if (!check) return { personal: null, refused: 'unavailable' }
+    if (!check.exists) return { personal: null, refused: 'unknown' }
+    return check.self ? { personal: null, refused: 'self' } : { personal }
+  }
+
+  /**
+   * What a unit sees: its A/B list price, and the referral price when `ref` is a personal referral
+   * link that carries money (as far as can be told before the buyer's email is known).
+   */
+  async pricingFor(unit?: string | null, ref?: string | null): Promise<Pricing & { arm: string }> {
     const { arm, price } = this.priceFor(unit)
-    return { arm, price, referralPrice: this.personalRef(ref) ? referralPrice(price, this.terms().discountPct) : null }
+    return { arm, price, referralPrice: (await this.referralFor(ref)).personal ? referralPrice(price, this.terms().discountPct) : null }
   }
 
   /** The booking page was shown to this unit: the A/B denominator. */
@@ -368,7 +401,7 @@ export class Service {
       const token = randomBytes(18).toString('base64url')
       const held = this.store.hold({ ...base, priceUsd: 0, path, confirmToken: token }, this.now(), { email, domain })
       if (held === 'free-used')
-        throw new InputError(`${email} or ${domain} already has a free door (one per email and per website). You can book this one without the badge for ${usd(quote(price * 100, this.personalRef(base.ref) ? this.terms() : { discountPct: 0, commissionPct: 0 }).paidCents)}.`, 'email')
+        throw new InputError(`${email} or ${domain} already has a free door (one per email and per website). You can book this one without the badge for ${usd(quote(price * 100, (await this.referralFor(base.ref, email)).personal ? this.terms() : { discountPct: 0, commissionPct: 0 }).paidCents)}.`, 'email')
       if (!held) throw new InputError(`Door ${d.n} is taken. Pick another.`, 'door')
       const snippet = badgeSnippet(this.config.origin, { slug: e.calendar.slug, year: e.year, name: e.calendar.name }, domain)
       await this.mailConfirmBooking(held, label, token, snippet).catch((err) => console.error('[holidays] confirm mail', err))
@@ -385,24 +418,12 @@ export class Service {
       }
     }
 
-    // The referral split, in cents. A self-referral or a code its site does not know pays the list price.
+    // The referral split, in cents. With the lookup on, a self-referral, a code the waitlist does
+    // not know and a lookup that cannot answer all pay the list price and open no ledger row.
     const terms = this.terms()
-    let personal = this.personalRef(base.ref)
-    let selfReferral = false
-    if (personal && this.config.referral?.referrer) {
-      const asked = personal
-      try {
-        const owner = await this.config.referral.referrer(asked.code, asked.site)
-        if (!owner) personal = null
-        else if (normalizeEmail(owner.email) === normalizeEmail(email)) {
-          personal = null
-          selfReferral = true
-        }
-      } catch (err) {
-        console.error(`[holidays] referrer lookup ${asked.code}.${asked.site}`, err)
-      }
-    }
+    const { personal, refused } = await this.referralFor(base.ref, email)
     const q = quote(price * 100, personal ? terms : { discountPct: 0, commissionPct: 0 })
+    const note = refused ? refusalText(refused, q.listCents) : ''
     const due = q.paidCents / 100
     const held = this.store.hold({ ...base, priceUsd: due, path }, this.now(), undefined, personal ? { ...personal, ...q } : null)
     if (!held || held === 'free-used') throw new InputError(`Door ${d.n} is taken. Pick another.`, 'door')
@@ -437,12 +458,13 @@ export class Service {
       priceUsd: due,
       listPriceUsd: price,
       ...(q.discountCents ? { discountPct: q.discountPct, discountUsd: q.discountCents / 100 } : {}),
+      ...(refused ? { referralRefused: refused, referralNote: note } : {}),
       holdMinutes: HOLD_MS / 60_000,
       door: label,
       bookingUrl: this.link(`/booked/${held.id}`),
       checkoutUrl: session.url,
       sessionId: session.id,
-      next: `Pay ${usd(q.paidCents)}${q.discountCents ? ` (${usd(q.listCents)} less the ${q.discountPct}% referral discount of ${usd(q.discountCents)})` : ''} at ${session.url} within ${HOLD_MS / 60_000} minutes; the door goes live when the payment confirms.${selfReferral ? ' That referral link is your own, so it carries no discount and no commission.' : ''}`,
+      next: `Pay ${usd(q.paidCents)}${q.discountCents ? ` (${usd(q.listCents)} less the ${q.discountPct}% referral discount of ${usd(q.discountCents)})` : ''} at ${session.url} within ${HOLD_MS / 60_000} minutes; the door goes live when the payment confirms.${note ? ` ${note}` : ''}`,
     }
   }
 

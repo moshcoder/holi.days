@@ -64,7 +64,8 @@ Doors booked free with the badge carry no discount and no commission.
 API, the MCP `book_door` answer and the CLI all give the list price, the discount and the amount
 due. API reads keep `price` as the list price and add `referralPrice` when the caller has a
 personal ref (the `hd_ref` cookie or `?ref=`). `POST /api/v1/book` answers with `listPriceUsd`,
-`discountPct`, `discountUsd` and `priceUsd` (the amount due). The CrawlProof experiment still
+`discountPct`, `discountUsd` and `priceUsd` (the amount due), and with `referralRefused` and
+`referralNote` when a personal ref carried no money (see "Checking the code"). The CrawlProof experiment still
 records the arm; its revenue event is the amount paid.
 
 **The ledger.** Table `referral_commissions` has one row per referred paid booking: booking id,
@@ -89,17 +90,46 @@ POST /api/v1/admin/commissions/:id/void                             one pending 
 **Public:** `GET /api/v1/referral-terms` returns the percentages in force and what they apply to
 (no key, CORS open), so other sites show the real numbers.
 
-**What is not checked.** holi.days has the code but not the list of codes, so:
+**Checking the code (0.6.0).** holi.days has the code but not the list of codes. Those live in
+the waitlist API (moshcoding), which answers
+`POST /api/waitlist/referrals/lookup {code, site, email?}` with `{exists, self}` and nothing
+else. Set `REFERRAL_LOOKUP_URL` to that endpoint and `REFERRAL_LOOKUP_KEY` to the bearer secret
+moshcoding holds as its own `REFERRAL_LOOKUP_KEY`. Then a personal ref carries money (the
+discount and a ledger row) only when:
 
-- It cannot tell that a code exists. Anyone who adds a well-formed `ref=<code>.<site>` gets the
-  discount. A commission for a code the waitlist does not know is never payable: resolve the code
-  to a person in the waitlist API (moshcoding) before paying.
-- It cannot tell that the buyer is the referrer. Each ledger row in the admin list carries the
-  buyer's email (`buyerEmail`): compare it with the code owner's email before paying, and void the
-  row when they are the same person. `Config.referral.referrer` in `src/service.ts` is the seam for
-  an automatic check (it refuses the discount and the commission when the code owner's email
-  equals the buyer's, and drops unknown codes); nothing is wired to it in `src/server.ts` because
-  the waitlist API has no lookup for it yet.
+- the code exists: it belongs to a confirmed signup on that site's list; and
+- the buyer is not its owner, by the waitlist's email rule (case, `+tag`, Gmail dots).
+
+Before the buyer's email is known (a price on a page or in an API read) only existence can be
+checked, so the code's owner still sees the referral price there. At booking the email is sent
+with the lookup. A buyer whose ref carries no money is charged the list price, no ledger row
+opens, and they are told why: `POST /api/v1/book` and the MCP `book_door` answer carry
+`referralRefused` (`self`, `unknown` or `unavailable`) and a sentence in `referralNote` and
+`next`; the web form shows that sentence and the amount on a page before the checkout.
+
+The lookup fails closed and never blocks a booking. No answer in 3 seconds, an error, a status
+other than 200 or a body that is not exactly two booleans all mean the ref carries no money:
+the booking goes ahead at the list price with no commission (`referralRefused: "unavailable"`).
+A URL with no key behaves the same. Existence answers, yes and no alike, are cached in memory
+for 5 minutes so price pages do not call out on every view, and a failed lookup is not retried
+by price pages for 30 seconds. A booking always asks fresh. The `self` answer is never cached.
+The buyer's email goes to the lookup and is not logged. A failed lookup logs the code and site.
+
+**With `REFERRAL_LOOKUP_URL` unset nothing is checked**, exactly as before 0.6.0, and both gaps
+are open:
+
+- Anyone who adds a well-formed `ref=<code>.<site>` gets the discount, and a ledger row opens for
+  a code that may not exist. A commission for a code the waitlist does not know is never
+  payable: resolve the code to a person in the waitlist before paying.
+- The buyer can be the referrer. Each ledger row in the admin list carries the buyer's email
+  (`buyerEmail`): compare it with the code owner's email before paying, and void the row when
+  they are the same person.
+
+**What is still not checked, lookup or not.**
+
+- A ledger row opened before the lookup was turned on was never checked. Check those by hand.
+- A code is checked when the door is booked, not again when the payment confirms or the payout is
+  made.
 - The shape cannot tell `<code>.<site>` from a site on a subdomain: `mothers.flower.pit.world`
   reads as code `mothers` on `flower.pit.world`. Set `REFERRAL_SITES` to the waitlist hosts to
   close that: a ref that is itself a listed host is a bare ref, and a personal ref must name a
@@ -129,10 +159,12 @@ Env: `PUBLIC_URL`, `DB_PATH`, `HOLIDAYS_ADMIN_KEY`, `RESEND_API_KEY`, `MAIL_FROM
 (pin every visitor to the winning arm once the test is stopped). Secrets live in
 the logicsrc vault `profullstack/holi-days--prod`, never in the repo.
 
-Referral programme (none of these is a secret):
+Referral programme (only `REFERRAL_LOOKUP_KEY` is a secret: it goes in the vault with the others):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `REFERRAL_LOOKUP_URL` | unset (nothing checked) | The waitlist lookup, `https://moshcoding.com/api/waitlist/referrals/lookup`. Set: a personal ref carries money only for a code that exists and a buyer who is not its owner; a lookup that fails means no discount and no commission. Unset: any well-formed code gets the discount and self-referral is not refused. |
+| `REFERRAL_LOOKUP_KEY` | unset | Bearer secret for the lookup. The same value as `REFERRAL_LOOKUP_KEY` on moshcoding. With the URL set and this unset every lookup fails, so no referral gets a discount or a commission. |
 | `REFERRAL_COMMISSION_PCT` | `20` | Percent of the amount paid that the referrer earns. Integer, clamped to 0..50; anything else falls back to the default. |
 | `REFERRAL_DISCOUNT_PCT` | `10` | Percent off the list price for the referred buyer. Integer, clamped to 0..50; anything else falls back to the default. |
 | `REFERRAL_SITES` | unset (any host) | Comma-separated hosts a personal ref may name. An entry is an exact host (`comp.lang.pit.world`) or, with a leading dot, a suffix (`.pit.world`). |

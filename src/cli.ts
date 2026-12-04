@@ -146,7 +146,7 @@ export async function main(argv = process.argv.slice(2), api: Backend & { base?:
         })
         out(r, () =>
           r.checkoutUrl
-            ? line(`Held ${r.door} for ${r.holdMinutes} minutes. Pay $${r.priceUsd}${r.discountUsd ? ` ($${r.listPriceUsd} less the ${r.discountPct}% referral discount of $${r.discountUsd})` : ''} here (any coin or PayPal):\n${r.checkoutUrl}\n\nThen: holidays status ${r.bookingId}`)
+            ? line(`Held ${r.door} for ${r.holdMinutes} minutes. Pay $${r.priceUsd}${r.discountUsd ? ` ($${r.listPriceUsd} less the ${r.discountPct}% referral discount of $${r.discountUsd})` : ''} here (any coin or PayPal):\n${r.checkoutUrl}${r.referralNote ? `\n\n${r.referralNote}` : ''}\n\nThen: holidays status ${r.bookingId}`)
             : line(`Held ${r.door} for ${r.holdMinutes} minutes, free with the badge.\n\n1. Put this on your site:\n${r.badge!.html}\n\n2. holidays verify ${r.bookingId}\n3. Click the link we emailed you.\n\nBoth done within the hold and the door is live: ${r.bookingUrl}`),
         )
         return 0
