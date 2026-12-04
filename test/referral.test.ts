@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { signWebhook } from '@profullstack/coinpay-onboard'
 import { Store } from '../src/db.ts'
 import { type AbEvents, armFor, armPrice, PRICE_ARMS } from '../src/pricing.ts'
-import { clampPct, normalizeEmail, parseReferral, priceLabel, quote, referralPrice, type Referrer, termsFromEnv, usd } from '../src/referrals.ts'
+import { clampPct, normalizeEmail, parseReferral, priceLabel, quote, type ReferralLookup, referralPrice, referralVerifier, termsFromEnv, usd } from '../src/referrals.ts'
 import { createApp } from '../src/server.ts'
 import { type Config, isRefund, Service } from '../src/service.ts'
 import { fakeNet } from './helpers.ts'
@@ -208,11 +208,13 @@ describe('booking a paid door', () => {
 
 describe('self-referral', () => {
   const owners: Record<string, string> = { [`${CODE}.${SITE}`]: 'Ref.Errer+list@GoogleMail.com' }
-  const referrer: Referrer = async (code, site) => {
+  // The waitlist's answer, as the lookup gives it: two booleans, never the owner's email.
+  const lookup: ReferralLookup = async (code, site, email) => {
     if (code === 'brokenxx') throw new Error('lookup down')
-    const email = owners[`${code}.${site}`]
-    return email ? { email } : null
+    const owner = owners[`${code}.${site}`]
+    return { exists: !!owner, self: !!owner && !!email && normalizeEmail(owner) === normalizeEmail(email) }
   }
+  const verified = () => ({ verify: referralVerifier(lookup, { log: () => {} }) })
 
   test('the same person by the waitlist rule: case, +tags, Gmail dots', () => {
     expect(normalizeEmail('Ref.Errer+list@GoogleMail.com')).toBe('referrer@gmail.com')
@@ -221,11 +223,12 @@ describe('self-referral', () => {
   })
 
   test('the referrer buying through their own link pays full price and earns nothing', async () => {
-    const { svc, checkouts } = setup({ referrer })
+    const { svc, checkouts } = setup(verified())
     const unit = unitFor('p19')
     const own = await book(svc, { unit, ref: REF, email: 'referrer@gmail.com' })
     expect(own.priceUsd).toBe(19)
     expect(own.discountUsd).toBeUndefined()
+    expect(own.referralRefused).toBe('self')
     expect(own.next).toContain('your own')
     expect(checkouts[0]!.amount).toBe(19)
     expect(svc.store.commissionFor(own.bookingId)).toBeNull()
@@ -235,15 +238,17 @@ describe('self-referral', () => {
     expect(svc.store.commissionFor(friend.bookingId)).toMatchObject({ status: 'pending', commissionCents: 342 })
   })
 
-  test('a code its site does not know is not a referral; a lookup that fails lets the booking through as referred', async () => {
-    const { svc } = setup({ referrer })
+  test('a code its site does not know is not a referral; a lookup that fails lets the booking through at the list price', async () => {
+    const { svc } = setup(verified())
     const unit = unitFor('p19')
     const unknown = await book(svc, { unit, ref: `zzzz9999.${SITE}` })
     expect(unknown.priceUsd).toBe(19)
+    expect(unknown.referralRefused).toBe('unknown')
     expect(svc.store.commissionFor(unknown.bookingId)).toBeNull()
     const outage = await book(svc, { unit, ref: `brokenxx.${SITE}` })
-    expect(outage.priceUsd).toBe(17.1)
-    expect(svc.store.commissionFor(outage.bookingId)).toMatchObject({ code: 'brokenxx', status: 'pending' })
+    expect(outage.priceUsd).toBe(19)
+    expect(outage.referralRefused).toBe('unavailable')
+    expect(svc.store.commissionFor(outage.bookingId)).toBeNull()
   })
 
   test('with no lookup configured the buyer email is not checked (the documented gap)', async () => {
