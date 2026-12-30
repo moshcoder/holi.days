@@ -31,7 +31,7 @@
 
     "@profullstack/cross-promo": ["@profullstack/cross-promo@0.1.0", "", { "bin": { "cross-promo": "bin/cross-promo.js" } }, "sha512-LQMxZSvApH1T+8WmMu/Nj1LqojXeTw6wAtpLfhuKFwx9eR36hQG/7vVIDkKpmU5zKw7UwARe20MOfFCak2+ejA=="],
 
-    "@profullstack/footer": ["@profullstack/footer@0.7.3", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-nW8cDBnSbJycclg5kS9nzXJC6dV727NrKa0ifsNafUGGQbIBfLgjzFypndauYkvq8oy4fcejakK7A2HboA5pbQ=="],
+    "@profullstack/footer": ["@profullstack/footer@0.10.1", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"], "bin": { "profullstack-footer": "bin/profullstack-footer.js" } }, "sha512-D7JIaejiEG/bSqnkKzDcrsBrPpOdjcgCQymkMzrY2kQptVl4DYqL4s0lM0icP7pZj2QrTarHCV5OrSNFuVQA/w=="],
 
     "@profullstack/hqtui": ["@profullstack/hqtui@0.11.1", "", { "bin": { "hqtui": "bin/hqtui.mjs" } }, "sha512-c/UzTmiRDjdLZQEO/gdVinUKtx6Q0WBPdixIm90MBTvC3DqFPqpersRs0BIDPS7XVokCSr1DtELI91kj5J1kCg=="],
 
